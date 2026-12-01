@@ -1259,10 +1259,18 @@ func (r *EmbyRemoteService) RemotePlaybackInfo(ctx context.Context, mount *model
 	return out, nil
 }
 
-// rewritePlayURLs 按挂载代理模式重写载荷内 MediaSources 的播放地址。
+// rewritePlayURLs 重写载荷内 MediaSources 的播放地址。
+//
 // 远程 Emby 的 PlaybackInfo 通常不返回 DirectStreamUrl（客户端靠它拼
-// /Videos/{Id}/stream），因此这里总是强制构造播放地址，完全由 MeBox 掌控
-// 直连（远程绝对 URL）或代理（本地 /Videos/{encoded}）的最终去向。
+// /Videos/{Id}/stream），因此这里总是强制构造播放地址。
+//
+// 地址一律是站内相对路径（/Videos/{encoded}/stream），不下发远程绝对 URL。
+// Emby 客户端（Tsukimi、官方 App 的 ffmpeg 层等）把这个字段当作
+// 「服务器基址 + /emby + 该字段」直接拼接，不看它是否已经带 scheme：给绝对
+// 地址会拼出 /embyhttps://remote.example/... 这种不存在的路径，服务端 SPA
+// 兜底返回 index.html，客户端拿到 HTML 后报「播放失败 · HTTP 404」。
+// 直连/代理的分流改由 embyVideoStreamHandler 决定：proxy_play=false 时 302
+// 到远程流端点，字节仍然不经过 MeBox，只是多一次跳转。
 func (r *EmbyRemoteService) rewritePlayURLs(value any, mount *model.EmbyMount, cfg *EmbyRemoteConfig, remoteID string) {
 	encoded := EncodeEmbyRemoteID(mount.ID, remoteID)
 	sources := collectMediaSources(value)
@@ -1271,24 +1279,17 @@ func (r *EmbyRemoteService) rewritePlayURLs(value any, mount *model.EmbyMount, c
 	}
 	for _, src := range sources {
 		mediaSourceID, _ := src["Id"].(string)
-		var streamPath, subtitlePlayURL string
-		if mount.ProxyPlay {
-			streamPath = "/Videos/" + url.PathEscape(encoded) + "/stream"
-			subtitlePlayURL = "/Videos/" + url.PathEscape(encoded)
-		} else {
-			base := r.embyBase(cfg)
-			streamPath = base + "/Videos/" + url.PathEscape(remoteID) + "/stream?api_key=" + url.QueryEscape(cfg.Token) + "&Static=true"
-			if mediaSourceID != "" {
-				streamPath += "&MediaSourceId=" + url.QueryEscape(mediaSourceID)
-			}
-			subtitlePlayURL = base + "/Videos/" + url.PathEscape(remoteID)
+		streamPath := "/Videos/" + url.PathEscape(encoded) + "/stream"
+		// 带上 MediaSourceId 才能命中客户端选中的那个版本（同一集里可能同时
+		// 存在 mkv 与空壳 mp4 两个源）。
+		if mediaSourceID != "" {
+			streamPath += "?MediaSourceId=" + url.QueryEscape(mediaSourceID)
 		}
-		// 直连/代理地址总是下发（PlaybackInfo 语义：客户端直接请求该 URL）。
 		src["DirectStreamUrl"] = streamPath
 		if _, exists := src["TranscodingUrl"]; exists {
 			src["TranscodingUrl"] = streamPath
 		}
-		rewriteSubtitleDeliveryURLs(src, subtitlePlayURL, cfg)
+		rewriteSubtitleDeliveryURLs(src, encoded)
 	}
 }
 
@@ -1324,8 +1325,15 @@ func collectMediaSources(value any) []map[string]any {
 var embySubtitleDeliveryRE = regexp.MustCompile(`/Subtitles/(\d+)/Stream(\.[A-Za-z0-9]+)?`)
 
 // rewriteSubtitleDeliveryURLs 把 MediaSource 内字幕轨道的 DeliveryUrl 改写到
-// subtitlePlayURL 前缀（客户端请求本地代理端点 / 远程绝对地址）。
-func rewriteSubtitleDeliveryURLs(src map[string]any, playURL string, cfg *EmbyRemoteConfig) {
+// MeBox 自己的 Emby 兼容路由：
+//
+//	/Videos/{encoded}/{mediaSourceId}/Subtitles/{index}/Stream.{ext}
+//
+// 三段缺一不可：远程 Emby 只认带 MediaSourceId 且有扩展名的形式，少了任何
+// 一段都直接 404（实测 /Videos/97388/Subtitles/2/Stream 与不带 .ass 的变体
+// 全部 404）。index 与扩展名从远程原始 DeliveryUrl 里取，取不到时退回 1 与
+// 无扩展名，由 handler 按 source codec 决定 Content-Type。
+func rewriteSubtitleDeliveryURLs(src map[string]any, encodedID string) {
 	if src == nil {
 		return
 	}
@@ -1333,6 +1341,7 @@ func rewriteSubtitleDeliveryURLs(src map[string]any, playURL string, cfg *EmbyRe
 	if !ok {
 		return
 	}
+	mediaSourceID, _ := src["Id"].(string)
 	for _, s := range streams {
 		stream, isMap := s.(map[string]any)
 		if !isMap || stream["Type"] != "Subtitle" {
@@ -1350,11 +1359,11 @@ func rewriteSubtitleDeliveryURLs(src map[string]any, playURL string, cfg *EmbyRe
 		if m := embySubtitleDeliveryRE.FindStringSubmatch(raw); len(m) >= 3 {
 			ext = m[2]
 		}
-		base := strings.TrimRight(playURL, "/")
-		delivery := base + "/Subtitles/" + idx + "/Stream" + ext
-		if !cfg.ProxyPlay && strings.TrimSpace(cfg.Token) != "" {
-			delivery += "?api_key=" + url.QueryEscape(cfg.Token)
+		delivery := "/Videos/" + url.PathEscape(encodedID)
+		if mediaSourceID != "" {
+			delivery += "/" + url.PathEscape(mediaSourceID)
 		}
+		delivery += "/Subtitles/" + idx + "/Stream" + ext
 		stream["DeliveryUrl"] = delivery
 	}
 }
@@ -1687,7 +1696,7 @@ func (r *EmbyRemoteService) proxyVideoStreamOnLine(ctx context.Context, w http.R
 }
 
 // ProxySubtitle 反向代理远程 Emby 字幕流。
-func (r *EmbyRemoteService) ProxySubtitle(ctx context.Context, w http.ResponseWriter, req *http.Request, acct *model.StrmAccount, remoteID, index string) error {
+func (r *EmbyRemoteService) ProxySubtitle(ctx context.Context, w http.ResponseWriter, req *http.Request, acct *model.StrmAccount, remoteID, mediaSourceID, index, format string) error {
 	cfg, err := r.configOf(acct)
 	if err != nil {
 		return err
@@ -1708,7 +1717,7 @@ func (r *EmbyRemoteService) ProxySubtitle(ctx context.Context, w http.ResponseWr
 			cfg.Token = lineCfg.Token
 			cfg.RemoteUserID = lineCfg.RemoteUserID
 		}
-		err := r.proxySubtitleOnLine(ctx, w, lineCfg, remoteID, index)
+		err := r.proxySubtitleOnLine(ctx, w, lineCfg, remoteID, mediaSourceID, index, format)
 		if err == nil {
 			r.adoptWorkingLine(ctx, acct, cfg, lineIdx)
 			return nil
@@ -1724,8 +1733,17 @@ func (r *EmbyRemoteService) ProxySubtitle(ctx context.Context, w http.ResponseWr
 	return errors.New("远程 Emby 字幕流请求失败")
 }
 
-func (r *EmbyRemoteService) proxySubtitleOnLine(ctx context.Context, w http.ResponseWriter, cfg *EmbyRemoteConfig, remoteID, index string) error {
-	endpoint := r.embyBase(cfg) + "/Videos/" + url.PathEscape(remoteID) + "/Subtitles/" + url.PathEscape(index) + "/Stream"
+// proxySubtitleOnLine 按远程 Emby 认的形式拼字幕地址：
+// /Videos/{id}/{mediaSourceId}/Subtitles/{index}/Stream.{ext}
+func (r *EmbyRemoteService) proxySubtitleOnLine(ctx context.Context, w http.ResponseWriter, cfg *EmbyRemoteConfig, remoteID, mediaSourceID, index, format string) error {
+	endpoint := r.embyBase(cfg) + "/Videos/" + url.PathEscape(remoteID)
+	if seg := strings.TrimSpace(mediaSourceID); seg != "" {
+		endpoint += "/" + url.PathEscape(seg)
+	}
+	endpoint += "/Subtitles/" + url.PathEscape(index) + "/Stream"
+	if ext := strings.TrimSpace(format); ext != "" {
+		endpoint += "." + strings.TrimPrefix(ext, ".")
+	}
 	endpoint += "?api_key=" + url.QueryEscape(cfg.Token)
 	upstream, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {

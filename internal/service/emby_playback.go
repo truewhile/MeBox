@@ -74,7 +74,12 @@ func (e *EmbyService) ProxyRemoteVideoStream(ctx context.Context, w http.Respons
 }
 
 // ProxyRemoteSubtitle 反向代理远程 Emby 字幕流。
-func (e *EmbyService) ProxyRemoteSubtitle(ctx context.Context, w http.ResponseWriter, r *http.Request, mountID, remoteID, index string) error {
+//
+// mediaSourceID 与 format 来自客户端的请求路径，必须原样转发：远程 Emby 的
+// 字幕端点只认 /Videos/{id}/{mediaSourceId}/Subtitles/{index}/Stream.{ext}，
+// 省略 MediaSourceId 或扩展名都会 404（这也是此前所有远程字幕都取不到的原因）。
+// 两者为空时退回不带该段的路径，兼容老客户端。
+func (e *EmbyService) ProxyRemoteSubtitle(ctx context.Context, w http.ResponseWriter, r *http.Request, mountID, remoteID, mediaSourceID, index, format string) error {
 	if e == nil || e.remote == nil {
 		return ErrSubtitleNotFound
 	}
@@ -82,7 +87,7 @@ func (e *EmbyService) ProxyRemoteSubtitle(ctx context.Context, w http.ResponseWr
 	if err != nil {
 		return ErrSubtitleNotFound
 	}
-	return e.remote.ProxySubtitle(ctx, w, r, acct, remoteID, index)
+	return e.remote.ProxySubtitle(ctx, w, r, acct, remoteID, mediaSourceID, index, format)
 }
 
 // ProxyRemoteSetPlayed 把已看/未看状态透传到远程 Emby。

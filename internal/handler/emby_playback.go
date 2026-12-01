@@ -131,7 +131,13 @@ func embySubtitleStreamHandler(svc *service.Container) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		encodedID := c.Param("id")
 		if accountID, remoteID, ok := service.DecodeEmbyRemoteID(encodedID); ok {
-			if err := svc.Emby.ProxyRemoteSubtitle(c.Request.Context(), c.Writer, c.Request, accountID, remoteID, c.Param("index")); err != nil {
+			// 客户端请求的是带 MediaSourceId 与扩展名的形式
+			// (/Videos/{id}/{mediaSourceId}/Subtitles/{index}/Stream.ass)，
+			// 转发给远程时必须原样带上这两段——远程 Emby 少了任何一段都回 404。
+			if err := svc.Emby.ProxyRemoteSubtitle(
+				c.Request.Context(), c.Writer, c.Request,
+				accountID, remoteID, c.Param("seg"), c.Param("index"), c.Param("format"),
+			); err != nil {
 				embyError(c, http.StatusNotFound, "subtitle not found")
 				return
 			}
@@ -310,21 +316,17 @@ func embyAppendAPIKey(raw, token string) string {
 }
 
 // embyVideoStreamHandler 是 GET /Videos/{id}/stream 的入口。
-// 远程 Emby 条目（embyremote~ 前缀）走反向代理；本地条目直接代理到
-// /api/stream/{id}（同一个 ServeFile）。
+//
+// 远程 Emby 条目（embyremote~ 前缀）按挂载的 proxy_play 分流：代理模式反向
+// 拉流，直连模式 302 到远程 Emby 的流端点（播放字节不经过 MeBox）。分流放在
+// 这里而不是 PlaybackInfo 里，是因为下发给客户端的 DirectStreamUrl 必须是站内
+// 相对路径——客户端会把它拼在「服务器基址 + /emby」后面，给绝对 URL 会拼成
+// /embyhttps://... 这种坏路径。本地条目直接代理到 /api/stream/{id}。
 func embyVideoStreamHandler(svc *service.Container, cloudMode string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		encodedID := c.Param("id")
 		if accountID, remoteID, ok := service.DecodeEmbyRemoteID(encodedID); ok {
-			if err := svc.Emby.ProxyRemoteVideoStream(c.Request.Context(), c.Writer, c.Request, accountID, remoteID); err != nil {
-				if errors.Is(err, service.ErrEmbyRemoteNotFound) {
-					c.Status(http.StatusNotFound)
-					return
-				}
-				if !c.Writer.Written() {
-					c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-				}
-			}
+			embyRemoteVideoStream(c, svc, accountID, remoteID)
 			return
 		}
 		uid := embyUserID(c)
@@ -365,6 +367,53 @@ func embyVideoStreamHandler(svc *service.Container, cloudMode string) gin.Handle
 			}
 		}
 	}
+}
+
+// embyRemoteVideoStream 处理远程 Emby 视频流请求（/Videos/{encoded}/stream）。
+//
+// 分流规则与 /api/stream 一致：
+//   - 挂载开了 proxy_play，或客户端带 ?proxy=1（网页端 VR 全景要读帧）→ 反向代理；
+//   - 其它情况 302 到远程 Emby 的流端点，字节不经过 MeBox。
+//
+// 之所以要在这里分流而不是直接下发远程绝对地址：Emby 客户端把 PlaybackInfo
+// 里的 DirectStreamUrl 当相对路径拼接（服务器基址 + /emby + 字段），给绝对
+// URL 会拼成 /embyhttps://... ，随后拿到前端 index.html 并报「HTTP 404」。
+func embyRemoteVideoStream(c *gin.Context, svc *service.Container, accountID, remoteID string) {
+	ctx := c.Request.Context()
+	mount, acct, err := svc.EmbyRemote.ResolveMount(ctx, accountID)
+	if err != nil || mount == nil || acct == nil {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	// 反向代理：保留 Range 语义，客户端拖动进度条照常工作。
+	if mount.ProxyPlay || wantSameOriginProxy(c) {
+		if err := svc.Emby.ProxyRemoteVideoStream(ctx, c.Writer, c.Request, accountID, remoteID); err != nil {
+			if !c.Writer.Written() {
+				c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			}
+		}
+		return
+	}
+	target, err := svc.EmbyRemote.WebStreamURL(ctx, acct, remoteID)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	// 客户端选中的 MediaSourceId 要透传，否则远程默认给第一个源。
+	if msid := strings.TrimSpace(c.Query("MediaSourceId")); msid != "" {
+		target += "&MediaSourceId=" + url.QueryEscape(msid)
+	}
+	// HTTPS 页面拉 HTTP 直链会被浏览器按 Mixed Content 拦掉，降级走同源代理。
+	if requestIsHTTPS(c) && strings.HasPrefix(strings.ToLower(target), "http://") {
+		if err := svc.Emby.ProxyRemoteVideoStream(ctx, c.Writer, c.Request, accountID, remoteID); err != nil {
+			if !c.Writer.Written() {
+				c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			}
+		}
+		return
+	}
+	setRedirectNoStoreHeaders(c)
+	c.Redirect(http.StatusFound, target)
 }
 
 func embyPlaybackRedirectToken(c *gin.Context, svc *service.Container) string {
