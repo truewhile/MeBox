@@ -219,18 +219,40 @@ func embyAttachTokenToMediaSources(sources []map[string]any, token string) {
 		}
 		// Subtitle streams advertise a DeliveryUrl; the official Emby client
 		// fetches it directly, so it must carry the auth token too.
-		if streams, ok := source["MediaStreams"].([]map[string]any); ok {
-			for _, stream := range streams {
-				if stream["Type"] != "Subtitle" {
-					continue
-				}
-				raw, ok := stream["DeliveryUrl"].(string)
-				if !ok {
-					continue
-				}
-				stream["DeliveryUrl"] = embyAppendAPIKey(raw, token)
+		for _, stream := range embyMediaStreamMaps(source["MediaStreams"]) {
+			if stream["Type"] != "Subtitle" {
+				continue
+			}
+			raw, ok := stream["DeliveryUrl"].(string)
+			if !ok {
+				continue
+			}
+			stream["DeliveryUrl"] = embyAppendAPIKey(raw, token)
+		}
+	}
+}
+
+// embyMediaStreamMaps 把 MediaSource.MediaStreams 归一化成 map 切片。
+//
+// 本地条目的流列表由 Go 代码直接构造，类型是 []map[string]any；远程 Emby
+// （embyremote~ 前缀）的 PlaybackInfo 是 JSON 解码出来的，同一个字段的类型
+// 是 []any。只认前者会让远程挂载库的字幕 DeliveryUrl 拿不到 api_key，
+// Yamby 这类不走请求头、直接拉 DeliveryUrl 的客户端会收到 401（表现为
+// 「这集加载不出字幕」）。
+func embyMediaStreamMaps(value any) []map[string]any {
+	switch typed := value.(type) {
+	case []map[string]any:
+		return typed
+	case []any:
+		out := make([]map[string]any, 0, len(typed))
+		for _, item := range typed {
+			if stream, ok := item.(map[string]any); ok {
+				out = append(out, stream)
 			}
 		}
+		return out
+	default:
+		return nil
 	}
 }
 

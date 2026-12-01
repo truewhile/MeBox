@@ -188,3 +188,48 @@ func TestEmbySubtitleDeliveryUrlGetsToken(t *testing.T) {
 		t.Fatalf("DeliveryUrl %q missing auth token", deliveryURL)
 	}
 }
+
+// 回归：远程 Emby（embyremote~ 前缀）条目的 PlaybackInfo 是 JSON 解码得到的，
+// MediaStreams 的实际类型是 []any 而不是本地条目的 []map[string]any。此前补
+// token 的分支只认后者，远程挂载库的字幕 DeliveryUrl 因此一直不带 api_key，
+// Yamby 这类直接拉 DeliveryUrl、不复用请求头的客户端会拿到 401，表现为
+// 「这集加载不出字幕」。
+func TestEmbyDeliveryUrlGetsTokenForJSONDecodedRemoteSource(t *testing.T) {
+	const token = "remote-jwt-token"
+	// 与真实远程载荷一致：整条 PlaybackInfo 由 encoding/json 解码而来。
+	const payload = `{
+		"MediaSources": [{
+			"Id": "mediasource_98237",
+			"DirectStreamUrl": "/Videos/embyremote~acct~97388/stream?MediaSourceId=mediasource_98237",
+			"MediaStreams": [
+				{"Type": "Video", "Index": 0, "Codec": "h264"},
+				{"Type": "Audio", "Index": 1, "Codec": "flac"},
+				{"Type": "Subtitle", "Index": 3, "Codec": "ass", "DeliveryMethod": "External",
+				 "DeliveryUrl": "/Videos/embyremote~acct~97388/mediasource_98237/Subtitles/3/Stream.ass"}
+			]
+		}]
+	}`
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+
+	embyAttachTokenToMediaSourcesValue(decoded, token)
+
+	source := decoded["MediaSources"].([]any)[0].(map[string]any)
+	streams, ok := source["MediaStreams"].([]any)
+	if !ok {
+		t.Fatalf("MediaStreams should stay JSON-typed []any, got %#v", source["MediaStreams"])
+	}
+	for _, s := range streams {
+		stream := s.(map[string]any)
+		if stream["Type"] != "Subtitle" {
+			continue
+		}
+		if got, _ := stream["DeliveryUrl"].(string); !strings.Contains(got, "api_key="+token) {
+			t.Fatalf("remote subtitle DeliveryUrl %q missing auth token", got)
+		}
+		return
+	}
+	t.Fatalf("no subtitle stream in payload: %#v", source)
+}
