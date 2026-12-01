@@ -67,8 +67,15 @@ func playbackInfoHandler(svc *service.Container) gin.HandlerFunc {
 			}
 		}
 		// 直连播放只需要外挂字幕；内嵌字幕由播放器从容器里解。
+		// 远程 Emby 条目的字幕在远程服务器上，MeBox 本地没有文件可扫，
+		// 必须向远程 Emby 拉取（见 RemoteSubtitleTracks），否则移动端会
+		// 认为「这集没有字幕」。
 		subtitles := []service.SubtitleTrack{}
-		if svc.Subtitle != nil && !(svc.EmbyRemote != nil && service.IsEmbyRemoteID(m.ID)) {
+		if svc.EmbyRemote != nil && service.IsEmbyRemoteID(m.ID) {
+			if remote, err := svc.EmbyRemote.RemoteSubtitleTracks(c.Request.Context(), m.ID); err == nil {
+				subtitles = remote
+			}
+		} else if svc.Subtitle != nil {
 			if discovered, err := svc.Subtitle.DiscoverExternalOnly(c.Request.Context(), m.ID); err == nil && discovered != nil {
 				subtitles = discovered
 			}

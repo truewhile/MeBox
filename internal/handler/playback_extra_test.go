@@ -559,6 +559,9 @@ func TestHLSPlaylistForRemoteEmbyMediaDisabled(t *testing.T) {
 	}
 }
 
+// 远程 Emby 条目的字幕不再硬编码为空：改成向远程 Emby 拉取。
+// 这里只验证「远程账号解析不了时安全降级为空数组」这条兜底路径
+// （不 panic、不 500），真实字幕内容由 RemoteSubtitleTracks 的单测覆盖。
 func TestListSubtitlesForRemoteEmbyMediaReturnsEmptyTracks(t *testing.T) {
 	router, svc, secret := newPlaybackScopeTestRouter(t)
 	svc.EmbyRemote = &service.EmbyRemoteService{}

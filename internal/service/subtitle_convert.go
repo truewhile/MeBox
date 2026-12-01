@@ -6,6 +6,24 @@ import (
 	"strings"
 )
 
+// SubtitleToWebVTT 把一条原始字幕字节转成浏览器 <track> 能解析的 WebVTT。
+//
+// 本地字幕由 Serve 直接读文件后转换，远程 Emby 字幕拿到的同样是原始字节，
+// 走这个导出的入口做同样的转换（先归一化编码，再按 codec 转换）。
+func SubtitleToWebVTT(codec string, raw []byte) (string, error) {
+	text := decodeSubtitleText(raw)
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(codec), ".")) {
+	case "vtt", "webvtt":
+		return text, nil
+	case "srt", "subrip":
+		return srtToVTT(text), nil
+	case "ass", "ssa":
+		return assToVTT(text), nil
+	default:
+		return "", fmt.Errorf("unsupported subtitle format: %s", codec)
+	}
+}
+
 // srtToVTT performs the minimal SRT -> WebVTT transformation: prepend
 // "WEBVTT\n\n" and replace ',' with '.' in the timecode separators.
 func srtToVTT(body string) string {

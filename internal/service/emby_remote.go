@@ -1240,6 +1240,143 @@ func remoteSeriesPayloadFromEpisode(mount *model.EmbyMount, episode map[string]a
 	return out
 }
 
+// RemoteSubtitleRaw 取远程 Emby 上一条外挂字幕的原始字节（不转换）。
+//
+// 网页端的 /api/subtitles/:id?path= 与 /ass 端点靠本地文件系统读字幕，
+// 远程条目没有本地文件（Path 是远程机器上的 /mnt/... ），必须回源远程
+// Emby 取字节，否则网页播放器永远拿不到字幕（客户端直连 Emby 协议的
+// 路径由 /Videos/.../Subtitles/... 提供，不受影响）。
+//
+// codec 是字幕格式（ass / srt / ssa / vtt），远程只认带扩展名的地址。
+func (r *EmbyRemoteService) RemoteSubtitleRaw(ctx context.Context, encodedID, mediaSourceID, index, codec string, w io.Writer) error {
+	if r == nil || r.repo == nil {
+		return errors.New("remote subtitle unavailable")
+	}
+	mountID, remoteID, ok := DecodeEmbyRemoteID(encodedID)
+	if !ok {
+		return errors.New("invalid emby remote id")
+	}
+	_, acct, err := r.ResolveMount(ctx, mountID)
+	if err != nil || acct == nil {
+		return errors.New("emby mount or account not found")
+	}
+	cfg, err := r.remoteConfigWithToken(ctx, acct)
+	if err != nil {
+		return err
+	}
+	// MediaSourceId 与扩展名必须带上：远程只认
+	// /Videos/{id}/{mediaSourceId}/Subtitles/{index}/Stream.{ext}。
+	endpoint := r.embyBase(cfg) + "/Videos/" + url.PathEscape(remoteID)
+	if msid := strings.TrimSpace(mediaSourceID); msid != "" {
+		endpoint += "/" + url.PathEscape(msid)
+	}
+	endpoint += "/Subtitles/" + url.PathEscape(index) + "/Stream"
+	if ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(codec)), "."); ext != "" {
+		endpoint += "." + ext
+	}
+	endpoint += "?api_key=" + url.QueryEscape(cfg.Token)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Emby-Token", cfg.Token)
+	resp, err := r.stream.Do(req)
+	if err != nil {
+		return fmt.Errorf("连接远程 Emby 字幕流失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("远程 Emby 字幕流失败(%d)", resp.StatusCode)
+	}
+	_, err = io.Copy(w, resp.Body)
+	return err
+}
+
+// RemoteSubtitleTracks 把远程 Emby 条目的字幕轨转成 MeBox 自有 API 的
+// SubtitleTrack 列表（供 /api/media/:id/subtitles 使用，mebox-app 走这条）。
+//
+// 之前这个接口对远程条目直接返回空数组，移动端因此永远看不到远程媒体的字幕；
+// 字幕作为独立请求拉取是移动端的常见做法（网页端和小幻影视走 Emby 协议，
+// 由 /Videos/.../Subtitles/... 提供，不受影响）。
+//
+// URL 字段指向 MeBox 自己的 Emby 兼容字幕路由，客户端可直连取原始 ASS/SRT
+// 字节（不做 WebVTT 转换，保留 ASS 样式）。
+func (r *EmbyRemoteService) RemoteSubtitleTracks(ctx context.Context, encodedID string) ([]SubtitleTrack, error) {
+	if r == nil || r.repo == nil || r.repo.EmbyMount == nil || r.repo.StrmAccount == nil {
+		return []SubtitleTrack{}, nil
+	}
+	mountID, remoteID, ok := DecodeEmbyRemoteID(encodedID)
+	if !ok {
+		return nil, errors.New("invalid emby remote id")
+	}
+	mount, acct, err := r.ResolveMount(ctx, mountID)
+	if err != nil || mount == nil || acct == nil {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("emby mount or account not found")
+	}
+	cfg, err := r.remoteConfigWithToken(ctx, acct)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{"UserId": {r.remoteUserID(cfg)}}
+	var out map[string]any
+	if err := r.doGet(ctx, acct, cfg, "/Items/"+url.PathEscape(remoteID), q, &out); err != nil {
+		return nil, err
+	}
+	sources := collectMediaSources(map[string]any{"MediaSources": out["MediaSources"]})
+	if len(sources) == 0 {
+		// 有的远程服务器只在顶层返回 MediaStreams（没有 MediaSources 数组）。
+		sources = []map[string]any{{"Id": remoteID, "MediaStreams": out["MediaStreams"]}}
+	}
+	tracks := make([]SubtitleTrack, 0, 4)
+	for _, src := range sources {
+		mediaSourceID, _ := src["Id"].(string)
+		streams, _ := src["MediaStreams"].([]any)
+		for _, s := range streams {
+			stream, isMap := s.(map[string]any)
+			if !isMap || stream["Type"] != "Subtitle" {
+				continue
+			}
+			// 只列外挂字幕（与本地媒体的 DiscoverExternalOnly 口径一致）：
+			// 容器内嵌字幕由播放器自己从文件里解，服务端不提取。
+			if external, ok := stream["IsExternal"].(bool); ok && !external {
+				continue
+			}
+			index := remoteItemInt(stream, "Index")
+			if index <= 0 {
+				continue
+			}
+			codec := strings.ToLower(strings.TrimSpace(remoteItemString(stream, "Codec")))
+			lang := remoteItemString(stream, "Language")
+			title := remoteItemString(stream, "DisplayTitle")
+			if title == "" {
+				title = lang
+			}
+			tracks = append(tracks, SubtitleTrack{
+				Lang:   lang,
+				Label:  title,
+				Codec:  codec,
+				Source: "external",
+				// 与本地媒体同一套规则：ASS/SSA 交给网页播放器的 libass 渲染
+				// （保留样式），其它文本格式由 /api/subtitles 转成 WebVTT。
+				Delivery:    subtitleDeliveryForCodec(codec),
+				StreamIndex: index,
+				URL:         embyRemoteSubtitleURL(encodedID, mediaSourceID, strconv.Itoa(index), codec),
+				// 网页播放器取字节走 /api/subtitles/:id?path=<Path>，远程条目
+				// 没有本地文件，这里放一个可解析的引用（见 EncodeRemoteSubtitlePath），
+				// handler 解出 mediaSourceId/index/codec 后回源远程取流。
+				Path: EncodeRemoteSubtitlePath(mediaSourceID, index, codec),
+			})
+		}
+	}
+	if tracks == nil {
+		tracks = []SubtitleTrack{}
+	}
+	return tracks, nil
+}
+
 // RemotePlaybackInfo 拉取远程 PlaybackInfo，并按挂载的 proxy_play 配置重写
 // 播放 URL：不代理=指向远程绝对地址（播放字节不过 MeBox）；代理=指向 MeBox
 // 本地 /Videos/{encodedID} 端点（由 ProxyVideoStream 反代）。
@@ -1324,6 +1461,50 @@ func collectMediaSources(value any) []map[string]any {
 
 var embySubtitleDeliveryRE = regexp.MustCompile(`/Subtitles/(\d+)/Stream(\.[A-Za-z0-9]+)?`)
 
+// embyRemoteSubtitleURL 拼一条远程字幕在 MeBox 上的播放地址：
+// /Videos/{encoded}/{mediaSourceId}/Subtitles/{index}/Stream.{ext}
+func embyRemoteSubtitleURL(encodedID, mediaSourceID, index, codec string) string {
+	delivery := "/Videos/" + url.PathEscape(encodedID)
+	if msid := strings.TrimSpace(mediaSourceID); msid != "" {
+		delivery += "/" + url.PathEscape(msid)
+	}
+	delivery += "/Subtitles/" + url.PathEscape(strings.TrimSpace(index)) + "/Stream"
+	if ext := strings.TrimSpace(codec); ext != "" {
+		delivery += "." + strings.TrimPrefix(strings.ToLower(ext), ".")
+	}
+	return delivery
+}
+
+// remoteSubtitlePathPrefix 标记「这条字幕轨在远程 Emby 上」。
+//
+// 网页播放器取字幕时会用列表里的 Path 原样拼
+// /api/subtitles/:id?path=<Path>&token=...；远程条目的 Path 在远程机器上
+// （/mnt/...），本地读不到。这里把远程定位信息编码进 Path，handler 认得
+// 这个前缀就不去碰本地文件系统，直接回源远程 Emby。
+const remoteSubtitlePathPrefix = "embyremote-sub:"
+
+// EncodeRemoteSubtitlePath 把远程字幕的三要素编码成 Path 占位符。
+func EncodeRemoteSubtitlePath(mediaSourceID string, index int, codec string) string {
+	return remoteSubtitlePathPrefix + strings.Join([]string{
+		strings.TrimSpace(mediaSourceID),
+		strconv.Itoa(index),
+		strings.TrimPrefix(strings.ToLower(strings.TrimSpace(codec)), "."),
+	}, "|")
+}
+
+// DecodeRemoteSubtitlePath 解出 (mediaSourceID, index, codec)。不是远程
+// 字幕占位符时返回 ok=false，调用方按本地文件路径处理。
+func DecodeRemoteSubtitlePath(path string) (mediaSourceID, index, codec string, ok bool) {
+	if !strings.HasPrefix(path, remoteSubtitlePathPrefix) {
+		return "", "", "", false
+	}
+	parts := strings.SplitN(strings.TrimPrefix(path, remoteSubtitlePathPrefix), "|", 3)
+	if len(parts) != 3 {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
+}
+
 // rewriteSubtitleDeliveryURLs 把 MediaSource 内字幕轨道的 DeliveryUrl 改写到
 // MeBox 自己的 Emby 兼容路由：
 //
@@ -1331,8 +1512,13 @@ var embySubtitleDeliveryRE = regexp.MustCompile(`/Subtitles/(\d+)/Stream(\.[A-Za
 //
 // 三段缺一不可：远程 Emby 只认带 MediaSourceId 且有扩展名的形式，少了任何
 // 一段都直接 404（实测 /Videos/97388/Subtitles/2/Stream 与不带 .ass 的变体
-// 全部 404）。index 与扩展名从远程原始 DeliveryUrl 里取，取不到时退回 1 与
-// 无扩展名，由 handler 按 source codec 决定 Content-Type。
+// 全部 404）。index 与扩展名优先从远程原始 DeliveryUrl 里取，取不到就用
+// MediaStream 自己的 Index 与 Codec。
+//
+// 远程 Emby 的 PlaybackInfo 通常根本不返回 DeliveryUrl（实测 bgp.yt 的
+// PlaybackInfo / Items 载荷里都没有这个字段），所以不能像以前那样
+// 「raw == "" 就跳过」——那样客户端拿到的字幕流没有任何可取地址，Yamby
+// 这类完全依赖 DeliveryUrl 的客户端会判定「这集没有字幕」。
 func rewriteSubtitleDeliveryURLs(src map[string]any, encodedID string) {
 	if src == nil {
 		return
@@ -1348,23 +1534,36 @@ func rewriteSubtitleDeliveryURLs(src map[string]any, encodedID string) {
 			continue
 		}
 		raw, _ := stream["DeliveryUrl"].(string)
-		if raw == "" {
-			continue
-		}
-		idx := "1"
+
+		// 索引：远程 DeliveryUrl 里的数字优先，否则用流自身的 Index。
+		idx := ""
 		if m := embySubtitleDeliveryRE.FindStringSubmatch(raw); len(m) >= 2 {
 			idx = m[1]
 		}
+		if idx == "" {
+			if n := remoteItemInt(stream, "Index"); n > 0 {
+				idx = strconv.Itoa(n)
+			}
+		}
+		if idx == "" || idx == "0" {
+			idx = "1"
+		}
+
+		// 扩展名：DeliveryUrl 的 .ext 优先，否则用 Codec（ass/srt/ssa/vtt）。
 		ext := ""
 		if m := embySubtitleDeliveryRE.FindStringSubmatch(raw); len(m) >= 3 {
-			ext = m[2]
+			ext = strings.TrimPrefix(m[2], ".")
 		}
-		delivery := "/Videos/" + url.PathEscape(encodedID)
-		if mediaSourceID != "" {
-			delivery += "/" + url.PathEscape(mediaSourceID)
+		if ext == "" {
+			ext = strings.TrimSpace(remoteItemString(stream, "Codec"))
 		}
-		delivery += "/Subtitles/" + idx + "/Stream" + ext
-		stream["DeliveryUrl"] = delivery
+
+		stream["DeliveryUrl"] = embyRemoteSubtitleURL(encodedID, mediaSourceID, idx, ext)
+		// Emby / Jellyfin 客户端判断「这条字幕能不能直接拉」看的是
+		// DeliveryMethod=External + DeliveryUrl 的组合，缺一个就不列出来。
+		if _, exists := stream["DeliveryMethod"]; !exists {
+			stream["DeliveryMethod"] = "External"
+		}
 	}
 }
 
