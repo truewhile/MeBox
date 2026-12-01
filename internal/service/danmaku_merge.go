@@ -22,6 +22,10 @@ const (
 	// 不同源之间可能因精度处理差上零点几秒，用容差比对；文本仍要求完全一致，
 	// 因此不会把内容不同的弹幕误合。
 	danmakuMergeTimeToleranceSec = 0.5
+	// danmakuMergeMaxComments 限制合并后的条数。合并 10 个弹幕库时一集能到
+	// 几十万条，编码成 JSON 有几十 MB；移动端（256MB Java 堆）解析这种载荷
+	// 会把堆直接顶穿。超过上限时按固定间隔抽样（已按时间排序），仍然覆盖整集。
+	danmakuMergeMaxComments = 50_000
 )
 
 // danmakuComment 是合并用的归一化弹幕。
@@ -188,6 +192,15 @@ func mergeDanmakuComments(sets [][]danmakuComment) []danmakuComment {
 		}
 	}
 	sort.SliceStable(merged, func(i, j int) bool { return merged[i].TimeSec < merged[j].TimeSec })
+	if len(merged) > danmakuMergeMaxComments {
+		// 按固定间隔抽样，保持整集时间轴都有弹幕。
+		stride := (len(merged) + danmakuMergeMaxComments - 1) / danmakuMergeMaxComments
+		sampled := make([]danmakuComment, 0, danmakuMergeMaxComments)
+		for i := 0; i < len(merged); i += stride {
+			sampled = append(sampled, merged[i])
+		}
+		merged = sampled
+	}
 	return merged
 }
 
