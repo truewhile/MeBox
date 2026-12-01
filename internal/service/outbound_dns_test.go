@@ -121,15 +121,68 @@ func TestOutboundResolverFallsBackToConfiguredDNS(t *testing.T) {
 
 func TestOutboundDNSServer(t *testing.T) {
 	t.Setenv("MEBOX_DNS", "")
-	if got := outboundDNSServer(); got != defaultOutboundDNS {
-		t.Errorf("默认应为 %s，实得 %s", defaultOutboundDNS, got)
+	if got, tcp := outboundDNSServer(); got != defaultOutboundDNS || tcp {
+		t.Errorf("默认应为 %s/udp，实得 %s/tcp=%v", defaultOutboundDNS, got, tcp)
 	}
 	t.Setenv("MEBOX_DNS", "192.168.1.1")
-	if got := outboundDNSServer(); got != "192.168.1.1:53" {
+	if got, _ := outboundDNSServer(); got != "192.168.1.1:53" {
 		t.Errorf("省略端口应补 :53，实得 %s", got)
 	}
 	t.Setenv("MEBOX_DNS", "192.168.1.1:5353")
-	if got := outboundDNSServer(); got != "192.168.1.1:5353" {
+	if got, _ := outboundDNSServer(); got != "192.168.1.1:5353" {
 		t.Errorf("带端口应原样保留，实得 %s", got)
+	}
+	t.Setenv("MEBOX_DNS", "tcp://1.1.1.1")
+	if got, tcp := outboundDNSServer(); got != "1.1.1.1:53" || !tcp {
+		t.Errorf("tcp:// 前缀应生效，实得 %s/tcp=%v", got, tcp)
+	}
+	t.Setenv("MEBOX_DNS", "1.1.1.1,8.8.8.8")
+	if got, _ := outboundDNSServer(); got != "1.1.1.1:53" {
+		t.Errorf("多值应取第一个，实得 %s", got)
+	}
+	// 配成域名会依赖解析器自举，必须回退默认
+	t.Setenv("MEBOX_DNS", "dns.alidns.com")
+	if got, _ := outboundDNSServer(); got != defaultOutboundDNS {
+		t.Errorf("非 IP 应回退默认，实得 %s", got)
+	}
+}
+
+// 只有 loopback nameserver 的 resolv.conf 在 Termux 上很常见，必须判为不可用。
+func TestResolvConfLoopbackIsUnusable(t *testing.T) {
+	dir := t.TempDir()
+	loop := filepath.Join(dir, "resolv.conf")
+	if err := os.WriteFile(loop, []byte("nameserver ::1\nnameserver 127.0.0.1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if resolvConfUsable(loop) {
+		t.Fatalf("只有 loopback nameserver 应判为不可用")
+	}
+	good := filepath.Join(dir, "good.conf")
+	if err := os.WriteFile(good, []byte("nameserver ::1\nnameserver 223.5.5.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !resolvConfUsable(good) {
+		t.Fatalf("含一个可用 nameserver 应判为可用")
+	}
+}
+
+// MEBOX_DNS 显式配置必须优先于「存在但没有用」的 resolv.conf。
+func TestExplicitDNSOverridesBadResolvConf(t *testing.T) {
+	dir := t.TempDir()
+	loop := filepath.Join(dir, "resolv.conf")
+	if err := os.WriteFile(loop, []byte("nameserver ::1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MEBOX_DNS", "223.5.5.5")
+	if r := outboundResolver(loop); r == nil {
+		t.Fatalf("resolv.conf 只有 ::1 且配有 MEBOX_DNS 时应启用兜底解析器")
+	}
+	t.Setenv("MEBOX_DNS", "")
+	good := filepath.Join(dir, "good.conf")
+	if err := os.WriteFile(good, []byte("nameserver 8.8.8.8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := outboundResolver(good); r != nil {
+		t.Fatalf("系统配置可用且未显式指定时不应覆盖")
 	}
 }

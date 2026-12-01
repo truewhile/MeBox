@@ -167,24 +167,22 @@ func (s *StrmService) releaseDownloadSlot(provider string) {
 
 // NewStrmService constructs the STRM service.
 func NewStrmService(cfg *config.Config, log *zap.Logger, repos *repository.Container, crypto *CryptoService) *StrmService {
+	// 两条通路共用同一份 Dialer / 根证书判定，只 Clone 出不同的超时策略：
+	// 否则每处各调一次 outboundTransport() 会建两套连接池、重复扫一遍证书目录。
+	transport := outboundTransport()
+	// 视频流转发不能用带总超时的 client：http.Client.Timeout 覆盖整个
+	// 响应体读取，长视频必然超过 90s 被硬切。传输生命周期由请求 ctx
+	// （客户端断开即取消）控制，这里只保留建连/响应头阶段的兜底超时。
+	streamTransport := transport.Clone()
+	streamTransport.ResponseHeaderTimeout = 30 * time.Second
 	return &StrmService{
 		log:    log,
 		repo:   repos,
 		cfg:    cfg,
 		crypto: crypto,
-		http:   &http.Client{Timeout: 90 * time.Second, Transport: outboundTransport()},
-		// 视频流转发不能用带总超时的 client：http.Client.Timeout 覆盖整个
-		// 响应体读取，长视频必然超过 90s 被硬切。传输生命周期由请求 ctx
-		// （客户端断开即取消）控制，这里只保留建连/响应头阶段的兜底超时。
+		http:   &http.Client{Timeout: 90 * time.Second, Transport: transport},
 		streamHTTP: &http.Client{
-			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           outboundDialer(systemResolvConf).DialContext,
-				ForceAttemptHTTP2:     true,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 30 * time.Second,
-				IdleConnTimeout:       90 * time.Second,
-			},
+			Transport: streamTransport,
 		},
 		stopCh:           make(chan struct{}),
 		baseCtx:          context.Background(),
