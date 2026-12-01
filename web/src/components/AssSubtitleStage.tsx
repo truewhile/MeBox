@@ -104,7 +104,17 @@ export function AssSubtitleStage({
 
   useEffect(() => {
     timeOffsetRef.current = timeOffset
-    if (instanceRef.current) instanceRef.current.timeOffset = timeOffset
+    const instance = instanceRef.current
+    if (!instance) return
+    instance.timeOffset = timeOffset
+    // libass 只在新的视频帧到达时重绘：暂停状态下改偏移画面不会自己刷新。
+    // 这里用上一帧的尺寸/颜色信息主动补画一次，用户才能暂停着对齐字幕。
+    if (!instance._lastDemandTime) return
+    try {
+      void instance.manualRender(instance._lastDemandTime, true).catch(() => undefined)
+    } catch {
+      // 主动重绘是锦上添花：失败也要等下一帧照常渲染，不能影响播放。
+    }
   }, [timeOffset])
 
   return null

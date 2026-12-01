@@ -35,6 +35,8 @@ import {
 } from '../utils/playbackRate'
 import type { SubtitleChineseMode } from '../utils/subtitleChinese'
 import {
+  formatSubtitleDelay,
+  SUBTITLE_DELAY_STEPS,
   SUBTITLE_POSITION_OPTIONS,
   SUBTITLE_STYLE_OPTIONS,
   type SubtitlePosition,
@@ -160,6 +162,13 @@ type PlayerControlsProps = {
   onSelectSubtitle: (index: number) => void
   subtitleChineseMode: SubtitleChineseMode
   onSubtitleChineseModeChange: (mode: SubtitleChineseMode) => void
+  /**
+   * 当前字幕轨道的延迟（秒）：正数让字幕更晚出现，负数更早出现。
+   * 用来救时间轴本身就错位的字幕文件，按轨道分别记在本地。
+   */
+  subtitleDelay: number
+  onStepSubtitleDelay: (delta: number) => void
+  onResetSubtitleDelay: () => void
   subtitlePosition: SubtitlePosition
   onSubtitlePositionChange: (position: SubtitlePosition) => void
   subtitleStyle: SubtitleStylePreset
@@ -230,6 +239,9 @@ export function PlayerControls({
   onSelectSubtitle,
   subtitleChineseMode,
   onSubtitleChineseModeChange,
+  subtitleDelay = 0,
+  onStepSubtitleDelay,
+  onResetSubtitleDelay,
   subtitlePosition,
   onSubtitlePositionChange,
   subtitleStyle,
@@ -884,6 +896,9 @@ export function PlayerControls({
     (selectedSubtitle.delivery === 'webvtt' || selectedSubtitle.delivery === 'ass')
   const canAdjustSelectedSubtitle = selectedSubtitle?.delivery === 'webvtt'
   const usesOriginalASS = selectedSubtitle?.delivery === 'ass'
+  // 图片字幕（PGS/VobSub）由服务端烧录进视频流，网页端没有时间轴可调。
+  const isBurnSelectedSubtitle = selectedSubtitle?.delivery === 'burn'
+  const canDelaySelectedSubtitle = selectedSubtitle !== undefined && !isBurnSelectedSubtitle
   const qualityGroups = [
     { key: 'cloud', label: '115 云端', items: qualities.filter((quality) => quality.source !== 'local') },
     { key: 'local', label: '本地 HLS', items: qualities.filter((quality) => quality.source === 'local') },
@@ -994,6 +1009,11 @@ export function PlayerControls({
             subtitleIndex={subtitleIndex}
             onSelectSubtitle={onSelectSubtitle}
             canAdjustSelectedSubtitle={canAdjustSelectedSubtitle}
+            subtitleDelay={subtitleDelay}
+            onStepSubtitleDelay={onStepSubtitleDelay}
+            onResetSubtitleDelay={onResetSubtitleDelay}
+            canDelaySelectedSubtitle={canDelaySelectedSubtitle}
+            isBurnSelectedSubtitle={isBurnSelectedSubtitle}
             subtitlePosition={subtitlePosition}
             onSubtitlePositionChange={onSubtitlePositionChange}
             subtitleStyle={subtitleStyle}
@@ -1366,6 +1386,11 @@ export function PlayerControls({
                     setSubtitleMenuOpen(false)
                   }}
                   canAdjustSelectedSubtitle={canAdjustSelectedSubtitle}
+                  subtitleDelay={subtitleDelay}
+                  onStepSubtitleDelay={onStepSubtitleDelay}
+                  onResetSubtitleDelay={onResetSubtitleDelay}
+                  canDelaySelectedSubtitle={canDelaySelectedSubtitle}
+                  isBurnSelectedSubtitle={isBurnSelectedSubtitle}
                   subtitlePosition={subtitlePosition}
                   onSubtitlePositionChange={onSubtitlePositionChange}
                   subtitleStyle={subtitleStyle}
@@ -1508,6 +1533,11 @@ type SubtitleItemsProps = {
   subtitleIndex: number
   onSelectSubtitle: (index: number) => void
   canAdjustSelectedSubtitle: boolean
+  subtitleDelay: number
+  onStepSubtitleDelay: (delta: number) => void
+  onResetSubtitleDelay: () => void
+  canDelaySelectedSubtitle: boolean
+  isBurnSelectedSubtitle: boolean
   subtitlePosition: SubtitlePosition
   onSubtitlePositionChange: (position: SubtitlePosition) => void
   subtitleStyle: SubtitleStylePreset
@@ -1518,12 +1548,17 @@ type SubtitleItemsProps = {
   onSubtitleChineseModeChange: (mode: SubtitleChineseMode) => void
 }
 
-/** 字幕轨道列表 + 位置/样式/简繁设置。桌面端弹层与小屏设置面板共用同一份。 */
+/** 字幕轨道列表 + 延迟/位置/样式/简繁设置。桌面端弹层与小屏设置面板共用同一份。 */
 function SubtitleItems({
   subs,
   subtitleIndex,
   onSelectSubtitle,
   canAdjustSelectedSubtitle,
+  subtitleDelay,
+  onStepSubtitleDelay,
+  onResetSubtitleDelay,
+  canDelaySelectedSubtitle,
+  isBurnSelectedSubtitle,
   subtitlePosition,
   onSubtitlePositionChange,
   subtitleStyle,
@@ -1561,6 +1596,52 @@ function SubtitleItems({
           </button>
         )
       })}
+
+      {canDelaySelectedSubtitle && (
+        <>
+          <div className={PLAYER_MENU_DIVIDER} />
+          <div className="flex items-center justify-between px-2.5 pb-1">
+            <span className="text-[10px] uppercase tracking-wide text-white/35">字幕延迟</span>
+            <span className="flex items-center gap-1">
+              <span className="text-[10px] tabular-nums text-white/80">
+                {formatSubtitleDelay(subtitleDelay)}
+              </span>
+              {subtitleDelay !== 0 && (
+                <button
+                  type="button"
+                  onClick={onResetSubtitleDelay}
+                  title="恢复为不延迟"
+                  className="rounded px-1 py-0.5 text-[10px] text-white/45 transition hover:bg-white/10 hover:text-white"
+                >
+                  归零
+                </button>
+              )}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-1 px-2.5 pb-1">
+            {SUBTITLE_DELAY_STEPS.map((step) => (
+              <button
+                key={step}
+                type="button"
+                onClick={() => onStepSubtitleDelay(step)}
+                title={step > 0 ? `字幕整体推迟 ${step} 秒` : `字幕整体提前 ${-step} 秒`}
+                className="rounded-md bg-white/5 px-2 py-1 text-[10px] tabular-nums text-white/70 transition hover:bg-white/10"
+              >
+                {step > 0 ? `+${step}s` : `${step}s`}
+              </button>
+            ))}
+          </div>
+          <p className="px-2.5 pb-1 text-[10px] leading-relaxed text-white/40">
+            正数让字幕更晚出现，负数更早；每条字幕轨道分别记住自己的偏移。
+          </p>
+        </>
+      )}
+
+      {isBurnSelectedSubtitle && (
+        <p className="mx-2.5 mt-1 border-t border-white/10 px-0.5 pt-2 text-[10px] leading-relaxed text-white/45">
+          图片字幕（PGS/VobSub）是烧录在视频里的，改延迟需要重新转码，网页端暂不支持。
+        </p>
+      )}
 
       {canAdjustSelectedSubtitle && (
         <>

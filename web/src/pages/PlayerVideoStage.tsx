@@ -25,9 +25,11 @@ import { AssSubtitleStage } from '../components/AssSubtitleStage'
 import { DanmakuStage } from '../components/DanmakuStage'
 import { PlayerControls } from '../components/PlayerControls'
 import { Vr360Stage } from '../components/Vr360Stage'
+import { useSubtitleDelay } from '../hooks/useSubtitleDelay'
 import type { Vr360Profile } from '../utils/vr360'
 import {
   subtitleTextStyle,
+  subtitleTrackDelayKey,
   type SubtitlePosition,
   type SubtitleStylePreset,
 } from '../utils/subtitleDisplay'
@@ -405,6 +407,16 @@ export function PlayerVideoStage({
   // the server's WebVTT conversion so playback still has visible subtitles.
   const [assFallbackPath, setAssFallbackPath] = useState<string | null>(null)
   const activeSubtitleTrack = subtitleIndex >= 0 ? subs[subtitleIndex] : undefined
+  // 字幕延迟按轨道分别记住：错位是某个字幕文件自己的问题，换轨道不该沿用别人的偏移。
+  const subtitleDelayKey =
+    media && activeSubtitleTrack
+      ? subtitleTrackDelayKey(media.id, activeSubtitleTrack.path)
+      : null
+  const {
+    delay: subtitleDelay,
+    stepDelay: stepSubtitleDelay,
+    resetDelay: resetSubtitleDelay,
+  } = useSubtitleDelay(subtitleDelayKey)
 
   useEffect(() => {
     setAssFallbackPath(null)
@@ -670,11 +682,15 @@ export function PlayerVideoStage({
     }
 
     const updateCue = () => {
+      // 字幕时间轴对齐的是「源时间轴」：HLS 会话可能从中间开始（streamOffset），
+      // 用户手动调整的延迟再往后推（正数）或提前（负数）。两者都从这里一次性算掉，
+      // 下面的时间轴匹配与 <track> 回退路径才能得出同一时刻的字幕。
       const absoluteTime = video.currentTime + (streamOffset ?? 0)
+      const cueTime = absoluteTime - subtitleDelay
       if (subtitleTimeline?.path === selectedTrack.path) {
         const cues = uniqueSubtitleCues(
           subtitleTimeline.cues.filter(
-            (cue) => absoluteTime >= cue.startTime && absoluteTime <= cue.endTime,
+            (cue) => cueTime >= cue.startTime && cueTime <= cue.endTime,
           ),
         ).map((cue) => ({ ...cue, text: subtitleChineseConverter(cue.text) }))
         setActiveCues(cues)
@@ -692,8 +708,14 @@ export function PlayerVideoStage({
 
       // 优先从浏览器 activeCues 中取当前文本；若浏览器在 hidden 模式下延迟触发 cuechange，
       // 则从 tt.cues 中根据 video.currentTime 实时匹配当前字幕，确保初次加载无感立即可见。
+      // activeCues 由浏览器按原始 currentTime 算好，手动延迟不为 0 时必须走下面的手动匹配。
       const cues: SubtitleCue[] = []
-      if ((!streamOffset || streamOffset <= 0.05) && tt.activeCues && tt.activeCues.length > 0) {
+      if (
+        (!streamOffset || streamOffset <= 0.05) &&
+        subtitleDelay === 0 &&
+        tt.activeCues &&
+        tt.activeCues.length > 0
+      ) {
         for (let i = 0; i < tt.activeCues.length; i++) {
           const cue = tt.activeCues[i] as VTTCue
           if (cue && cue.text) {
@@ -705,8 +727,8 @@ export function PlayerVideoStage({
           const cue = tt.cues[i] as VTTCue
           if (
             cue &&
-            absoluteTime >= cue.startTime &&
-            absoluteTime <= cue.endTime &&
+            cueTime >= cue.startTime &&
+            cueTime <= cue.endTime &&
             cue.text
           ) {
             cues.push({ startTime: cue.startTime, endTime: cue.endTime, text: cue.text, settings: {} })
@@ -779,6 +801,7 @@ export function PlayerVideoStage({
     videoRef,
     media,
     streamOffset,
+    subtitleDelay,
     subtitleTimeline,
     tracksArmed,
     subtitleChineseConverter,
@@ -901,7 +924,9 @@ export function PlayerVideoStage({
                 key={`${media.id}:${assTrack.path}`}
                 videoRef={videoRef}
                 source={subtitlesAPI.assUrl(media.id, assTrack.path)}
-                timeOffset={streamOffset}
+                // libass 按「mediaTime + timeOffset」取字幕：要让它整体更晚出现，
+                // 就得把时间轴往回拨，所以手动延迟在这里是减法。
+                timeOffset={(streamOffset ?? 0) - subtitleDelay}
                 chineseMode={assTrack.source === 'external' ? subtitleChineseMode : 'original'}
                 onError={(error) => {
                   console.warn('libass subtitle rendering failed; falling back to WebVTT', error)
@@ -950,6 +975,9 @@ export function PlayerVideoStage({
             onSelectSubtitle={onSelectSubtitle}
             subtitleChineseMode={subtitleChineseMode}
             onSubtitleChineseModeChange={onSubtitleChineseModeChange}
+            subtitleDelay={subtitleDelay}
+            onStepSubtitleDelay={stepSubtitleDelay}
+            onResetSubtitleDelay={resetSubtitleDelay}
             subtitlePosition={subtitlePosition}
             onSubtitlePositionChange={onSubtitlePositionChange}
             subtitleStyle={subtitleStyle}
