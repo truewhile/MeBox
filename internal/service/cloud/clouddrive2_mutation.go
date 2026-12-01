@@ -269,9 +269,13 @@ func (p *cloudDrive2Provider) openListAPIPutFile(ctx context.Context, remotePath
 }
 
 // openListPathEscape 保留斜杠地 URL 编码远端路径（OpenList File-Path 需要）。
+// 幂等：对已含 %XX 的段先解码再编码一次，避免 %20 被二次编码成 %2520。
 func openListPathEscape(p string) string {
 	parts := strings.Split(strings.TrimPrefix(normalizeCloudDAVPath(p), "/"), "/")
 	for i, part := range parts {
+		if unescaped, err := url.PathUnescape(part); err == nil {
+			part = unescaped
+		}
 		parts[i] = url.PathEscape(part)
 	}
 	return strings.Join(parts, "/")

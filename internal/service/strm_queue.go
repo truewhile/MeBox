@@ -550,6 +550,9 @@ func downloadToFile(ctx context.Context, link *cloud.DirectLink, target string, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("http %d", resp.StatusCode)
 	}
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") {
+		return fmt.Errorf("下载返回 HTML（Content-Type: %s），可能是路径拼错或上游错误页", resp.Header.Get("Content-Type"))
+	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return err
 	}
@@ -557,6 +560,28 @@ func downloadToFile(ctx context.Context, link *cloud.DirectLink, target string, 
 	out, err := os.Create(tmp)
 	if err != nil {
 		return err
+	}
+	head := make([]byte, 12)
+	n, readErr := io.ReadFull(resp.Body, head)
+	if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return readErr
+	}
+	if n == 0 {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return errors.New("下载内容为空")
+	}
+	if !metaMagicMatches(head[:n], target) {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("文件内容与扩展名不符（前 %d 字节：% x）", n, head[:n])
+	}
+	if _, wErr := out.Write(head[:n]); wErr != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return wErr
 	}
 	_, copyErr := io.Copy(out, resp.Body)
 	closeErr := out.Close()
