@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -173,14 +172,14 @@ func NewStrmService(cfg *config.Config, log *zap.Logger, repos *repository.Conta
 		repo:   repos,
 		cfg:    cfg,
 		crypto: crypto,
-		http:   &http.Client{Timeout: 90 * time.Second},
+		http:   &http.Client{Timeout: 90 * time.Second, Transport: outboundTransport()},
 		// 视频流转发不能用带总超时的 client：http.Client.Timeout 覆盖整个
 		// 响应体读取，长视频必然超过 90s 被硬切。传输生命周期由请求 ctx
 		// （客户端断开即取消）控制，这里只保留建连/响应头阶段的兜底超时。
 		streamHTTP: &http.Client{
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				DialContext:           outboundDialer(systemResolvConf).DialContext,
 				ForceAttemptHTTP2:     true,
 				TLSHandshakeTimeout:   10 * time.Second,
 				ResponseHeaderTimeout: 30 * time.Second,
