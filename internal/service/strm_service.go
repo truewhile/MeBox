@@ -180,6 +180,7 @@ func NewStrmService(cfg *config.Config, log *zap.Logger, repos *repository.Conta
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,
 				DialContext:           outboundDialer(systemResolvConf).DialContext,
+				TLSClientConfig:       outboundTLSConfig(),
 				ForceAttemptHTTP2:     true,
 				TLSHandshakeTimeout:   10 * time.Second,
 				ResponseHeaderTimeout: 30 * time.Second,
