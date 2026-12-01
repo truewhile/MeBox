@@ -1316,19 +1316,25 @@ func (r *EmbyRemoteService) RemoteSubtitleTracks(ctx context.Context, encodedID 
 		}
 		return nil, errors.New("emby mount or account not found")
 	}
-	cfg, err := r.remoteConfigWithToken(ctx, acct)
+	// 复用已验通过的详情拉取：它走 /Users/{userId}/Items/{id} 且 Fields 里
+	// 已包含 MediaSources/MediaStreams（远程 /Items/{id} 会直接 404）。
+	_, out, err := r.remoteMediaDetailRaw(ctx, mount, acct, remoteID)
 	if err != nil {
 		return nil, err
 	}
-	q := url.Values{"UserId": {r.remoteUserID(cfg)}}
-	var out map[string]any
-	if err := r.doGet(ctx, acct, cfg, "/Items/"+url.PathEscape(remoteID), q, &out); err != nil {
-		return nil, err
+	if out == nil {
+		return []SubtitleTrack{}, nil
 	}
+	return subtitleTracksFromRemoteDetail(encodedID, out), nil
+}
+
+// subtitleTracksFromRemoteDetail 把远程条目详情载荷里的外挂字幕轨转成
+// SubtitleTrack 列表。抽成纯函数便于单测（不依赖网络与 repo）。
+func subtitleTracksFromRemoteDetail(encodedID string, out map[string]any) []SubtitleTrack {
 	sources := collectMediaSources(map[string]any{"MediaSources": out["MediaSources"]})
 	if len(sources) == 0 {
 		// 有的远程服务器只在顶层返回 MediaStreams（没有 MediaSources 数组）。
-		sources = []map[string]any{{"Id": remoteID, "MediaStreams": out["MediaStreams"]}}
+		sources = []map[string]any{{"MediaStreams": out["MediaStreams"]}}
 	}
 	tracks := make([]SubtitleTrack, 0, 4)
 	for _, src := range sources {
@@ -1371,10 +1377,7 @@ func (r *EmbyRemoteService) RemoteSubtitleTracks(ctx context.Context, encodedID 
 			})
 		}
 	}
-	if tracks == nil {
-		tracks = []SubtitleTrack{}
-	}
-	return tracks, nil
+	return tracks
 }
 
 // RemotePlaybackInfo 拉取远程 PlaybackInfo，并按挂载的 proxy_play 配置重写

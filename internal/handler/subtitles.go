@@ -20,7 +20,10 @@ func listSubtitlesHandler(svc *service.Container) gin.HandlerFunc {
 		if svc.EmbyRemote != nil && service.IsEmbyRemoteID(id) {
 			tracks, err := svc.EmbyRemote.RemoteSubtitleTracks(c.Request.Context(), id)
 			if err != nil {
-				tracks = []service.SubtitleTrack{}
+				// 之前这里静默吞成空数组，远程取字幕失败时完全看不出原因
+				// （客户端只会显示「没有字幕」）。把真实原因回给调用方。
+				c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "tracks": []service.SubtitleTrack{}})
+				return
 			}
 			if tracks == nil {
 				tracks = []service.SubtitleTrack{}

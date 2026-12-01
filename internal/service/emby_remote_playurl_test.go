@@ -168,6 +168,47 @@ func TestSubtitleToWebVTTRejectsUnknownCodec(t *testing.T) {
 	}
 }
 
+// 远程条目详情里的字幕流必须被转成 SubtitleTrack，且 Path 是可解析占位符。
+func TestRemoteSubtitleTracksFromDetailPayload(t *testing.T) {
+	// 模拟 remoteMediaDetailRaw 交给 RemoteSubtitleTracks 的载荷（ID 已伪装）。
+	out := map[string]any{
+		"MediaSources": []any{
+			map[string]any{
+				"Id": "mediasource_98237",
+				"MediaStreams": []any{
+					map[string]any{"Type": "Video", "Index": 0},
+					map[string]any{"Type": "Audio", "Index": 1},
+					map[string]any{
+						"Type": "Subtitle", "Index": 2, "Codec": "ass",
+						"IsExternal": true, "Language": "zh-CN",
+						"DisplayTitle": "Chinese Simplified (ASS)",
+					},
+					map[string]any{
+						// 内嵌字幕：不该出现在列表里。
+						"Type": "Subtitle", "Index": 3, "Codec": "ass",
+						"IsExternal": false, "Language": "jpn",
+					},
+				},
+			},
+		},
+	}
+	tracks := subtitleTracksFromRemoteDetail("embyremote~m1~97388", out)
+	if len(tracks) != 1 {
+		t.Fatalf("expected only the external track, got %d: %#v", len(tracks), tracks)
+	}
+	got := tracks[0]
+	if got.Codec != "ass" || got.Lang != "zh-CN" || got.StreamIndex != 2 {
+		t.Fatalf("unexpected track: %#v", got)
+	}
+	if got.Delivery != "ass" {
+		t.Fatalf("ASS should keep libass delivery, got %q", got.Delivery)
+	}
+	msid, idx, codec, ok := DecodeRemoteSubtitlePath(got.Path)
+	if !ok || msid != "mediasource_98237" || idx != "2" || codec != "ass" {
+		t.Fatalf("Path placeholder malformed: %q -> (%q,%q,%q,%v)", got.Path, msid, idx, codec, ok)
+	}
+}
+
 func TestMapRemoteItemToMediaExtractsCodecsAndContainer(t *testing.T) {
 	r := &EmbyRemoteService{}
 	item := map[string]any{
