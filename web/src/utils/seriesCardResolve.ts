@@ -37,6 +37,8 @@ export async function resolveSeriesCardByKey(libraryID: string, key: string): Pr
     linkMedia: grouped?.linkMedia ?? rep,
     count: episodes.length,
     is_series: true,
+    // 服务端已按 key 圈定集列表，直接带上，详情面板无需再按 key 反查。
+    episodes,
   }
 }
 

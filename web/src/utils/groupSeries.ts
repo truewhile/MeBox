@@ -38,6 +38,13 @@ export type SeriesCard = {
   count: number
   is_series?: boolean
   last_added_at?: string
+  /**
+   * 折叠进这张卡片的原始 media 行（只有本地归组的卡片带这个字段，服务端
+   * 返回的剧集卡片没有）。详情面板必须用它渲染剧集：卡片 key 在
+   * groupSeries 里可能按「库 + 标题 + 年份」这类整组上下文决定，单条 media
+   * 的 getSeriesKey 无法反推出同一个 key，按 key 过滤会得到空列表。
+   */
+  episodes?: Media[]
 }
 
 export const THEATRICAL_SEASON = -1
@@ -463,8 +470,9 @@ export function groupSeries(items: Media[] = []): SeriesCard[] {
     const mAddedAt = m.updated_at || m.created_at || ''
     const g = groups.get(key)
     if (!g) {
-      groups.set(key, { key, rep: m, linkMedia: m, count: 1, last_added_at: mAddedAt })
+      groups.set(key, { key, rep: m, linkMedia: m, count: 1, last_added_at: mAddedAt, episodes: [m] })
     } else {
+      g.episodes?.push(m)
       if (mAddedAt) {
         if (!g.last_added_at) {
           g.last_added_at = mAddedAt

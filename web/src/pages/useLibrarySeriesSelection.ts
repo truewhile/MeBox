@@ -59,11 +59,17 @@ export function useLibrarySeriesSelection({
   const requestedSeriesKey = !loading && isSeries ? (searchParams.get('series') ?? '') : ''
 
   const selectedEpisodes = useMemo(() => {
-    const sourceItems = isSeriesLibrary ? seriesEpisodeItems : items
-    if (!selectedSeries || sourceItems.length === 0) return []
+    if (!selectedSeries) return []
+    // 剧集库的集列表来自服务端（key 由服务端解析）；电影等单条目库的
+    // 卡片由 groupSeries 在本地折叠，卡片自身携带成员行，直接用它——
+    // 卡片 key 是整组上下文算出来的（例如「库 + 标题 + 年份」），拿单条
+    // media 的 getSeriesKey 反查会对不上，详情页就会显示 0 集。
     const eps = isSeriesLibrary
-      ? sourceItems
-      : sourceItems.filter((m) => getSeriesKey(m) === selectedSeries.key)
+      ? seriesEpisodeItems
+      : selectedSeries.episodes && selectedSeries.episodes.length > 0
+        ? selectedSeries.episodes
+        : items.filter((m) => getSeriesKey(m) === selectedSeries.key)
+    if (eps.length === 0) return []
     const seasons = new Map<number, Media[]>()
     for (const ep of eps) {
       const specialSection = specialSectionForMedia(ep)
