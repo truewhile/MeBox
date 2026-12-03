@@ -162,6 +162,41 @@ func (r *ReaderRepository) SaveSourceState(ctx context.Context, st *model.Reader
 	return r.db.WithContext(ctx).Save(st).Error
 }
 
+// UpdateSourceStateFields 只更新指定字段（列名 → 值），返回 found=false
+// 表示该 source_url 还没有状态行，调用方应改为新建。
+//
+// 书源会话状态原先只有整行覆盖写：每个请求都带着自己开始时的快照，只要
+// Cookie 变了就整行写回，会把其它请求期间刚保存的源变量覆盖成旧值。按字段
+// 更新后，各请求只会改动自己真正动过的列。
+func (r *ReaderRepository) UpdateSourceStateFields(ctx context.Context, sourceURL string, fields map[string]any) (bool, error) {
+	if len(fields) == 0 {
+		return true, nil
+	}
+	var existing model.ReaderSourceState
+	err := r.db.WithContext(ctx).Unscoped().
+		Select("id", "deleted_at").
+		First(&existing, "source_url = ?", sourceURL).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	updates := make(map[string]any, len(fields)+1)
+	for k, v := range fields {
+		updates[k] = v
+	}
+	if existing.DeletedAt.Valid {
+		// 历史行被软删过：更新时一起复活，否则后续查询仍然读不到。
+		updates["deleted_at"] = nil
+	}
+	err = r.db.WithContext(ctx).Unscoped().
+		Model(&model.ReaderSourceState{}).
+		Where("source_url = ?", sourceURL).
+		Updates(updates).Error
+	return true, err
+}
+
 // ListBooks 用户书架（按 order 排序）。
 func (r *ReaderRepository) ListBooks(ctx context.Context, userID string) ([]model.ReaderBook, error) {
 	var out []model.ReaderBook

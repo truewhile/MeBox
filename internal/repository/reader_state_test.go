@@ -177,6 +177,87 @@ func TestSaveSourceStateRevivesSoftDeletedRow(t *testing.T) {
 	}
 }
 
+// TestUpdateSourceStateFieldsPartial 按字段更新不能碰其它列。
+//
+// 回归背景：会话状态原先只有整行覆盖写，阅读链路里随便一个请求（Cookie 有
+// 变化就会 flush）结束都可能把设置页刚保存的源变量覆盖回旧快照，
+// 表现为「设置生效过，重启后又是默认」。
+func TestUpdateSourceStateFieldsPartial(t *testing.T) {
+	repo := newReaderTestRepo(t)
+	ctx := t.Context()
+	const url = "https://partial.example.com"
+
+	// 行不存在时返回 found=false，由调用方决定是否新建
+	if found, err := repo.UpdateSourceStateFields(ctx, url, map[string]any{
+		"cookies": `{"example.com":"a=1"}`,
+	}); err != nil || found {
+		t.Fatalf("缺失行应返回 found=false: found=%v err=%v", found, err)
+	}
+	if st, _ := repo.GetSourceState(ctx, url); st != nil {
+		t.Fatalf("缺失行不应被隐式创建: %+v", st)
+	}
+
+	if err := repo.SaveSourceState(ctx, &model.ReaderSourceState{
+		SourceURL: url,
+		Variable:  `{"线路":"https://v1.example.com"}`,
+		LoginInfo: `{"邮箱":"u@e.com"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 只更新 Cookie：变量与登录信息必须原样保留
+	found, err := repo.UpdateSourceStateFields(ctx, url, map[string]any{
+		"cookies": `{"example.com":"a=2"}`,
+	})
+	if err != nil || !found {
+		t.Fatalf("更新失败: found=%v err=%v", found, err)
+	}
+	st, err := repo.GetSourceState(ctx, url)
+	if err != nil || st == nil {
+		t.Fatalf("读回失败: %v", err)
+	}
+	if st.Cookies != `{"example.com":"a=2"}` {
+		t.Fatalf("Cookie 未更新: %q", st.Cookies)
+	}
+	if st.Variable != `{"线路":"https://v1.example.com"}` {
+		t.Fatalf("部分更新不应改动源变量: %q", st.Variable)
+	}
+	if st.LoginInfo != `{"邮箱":"u@e.com"}` {
+		t.Fatalf("部分更新不应改动登录信息: %q", st.LoginInfo)
+	}
+}
+
+// TestUpdateSourceStateFieldsRevivesSoftDeletedRow 部分更新同样要能复活软删行。
+func TestUpdateSourceStateFieldsRevivesSoftDeletedRow(t *testing.T) {
+	repo := newReaderTestRepo(t)
+	ctx := t.Context()
+	const url = "https://partial-deleted.example.com"
+
+	if err := repo.SaveSourceState(ctx, &model.ReaderSourceState{
+		SourceURL: url, Variable: `{"线路":"old"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.db.Exec(
+		"update reader_source_states set deleted_at = ? where source_url = ?",
+		time.Now(), url).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if found, err := repo.UpdateSourceStateFields(ctx, url, map[string]any{
+		"variable": `{"线路":"new"}`,
+	}); err != nil || !found {
+		t.Fatalf("软删行更新失败: found=%v err=%v", found, err)
+	}
+	st, err := repo.GetSourceState(ctx, url)
+	if err != nil || st == nil {
+		t.Fatalf("软删行应被复活: %v", err)
+	}
+	if st.Variable != `{"线路":"new"}` {
+		t.Fatalf("更新未生效: %q", st.Variable)
+	}
+}
+
 // TestImportUpdateKeepsSourceState 重新导入书源（更新 RawJSON）不应丢失登录态。
 func TestImportUpdateKeepsSourceState(t *testing.T) {
 	repo := newReaderTestRepo(t)
