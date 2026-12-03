@@ -86,6 +86,49 @@ var audioMediaVolatileParams = map[string]bool{
 	"ftime": true,
 }
 
+// bilibiliVolatileParams 是 B 站 DASH 直链里「每次 playurl 都会重签」的参数。
+//
+// 这些名字（e / f / v / os / platform / cid / bvid / mid …）放到通用表里很危险：
+// 别的书源可能真的用 ?f= 或 ?v= 区分不同音轨。所以只在确认是 B 站 CDN 域名时
+// 才剔除，通用表保持原样。
+var bilibiliVolatileParams = map[string]bool{
+	"e": true, "deadline": true, "upsig": true, "uparams": true, "trid": true,
+	"nbs": true, "oi": true, "mid": true, "gen": true, "og": true, "os": true,
+	"uipk": true, "platform": true, "bvc": true, "nettype": true, "bw": true,
+	"lrs": true, "v": true, "f": true, "qn_dyeid": true, "agrr": true,
+	"buvid": true, "build": true, "dl": true, "orderid": true, "hdnts": true,
+	"hdntl": true, "bili_jct": true, "pn": true, "fnval": true, "fnver": true,
+	"fourk": true,
+}
+
+// isBilibiliMediaHost 判断域名是否属于 B 站音视频 CDN（镜像域名经常轮换）。
+//
+// 注意 akamaized.net 是 Akamai 给所有客户的公共域名，不能整体当作 B 站：
+// B 站用的是 upos-hz-mirrorakam.akamaized.net 这一类带 upos 前缀的镜像。
+// 收窄前缀，避免把别的书源（或影视模块）的 Akamai 地址误判成 B 站、强行
+// 改成分块下载。
+func isBilibiliMediaHost(host string) bool {
+	if strings.HasSuffix(host, ".bilivideo.com") ||
+		strings.HasSuffix(host, ".bilivideo.cn") ||
+		strings.HasSuffix(host, ".hdslb.com") {
+		return true
+	}
+	return strings.HasPrefix(host, "upos-") && strings.HasSuffix(host, ".akamaized.net")
+}
+
+// bilibiliMediaIdentityPath 从 B 站媒体地址里取出「这段媒体是谁」。
+//
+// 形如 /upgcxcode/00/17/38177081700/38177081700-1-30280.m4s：
+// 38177081700 是 cid，30280 是音轨质量档。镜像域名与签名参数都会变，
+// 这一段才是稳定身份。取不到 upgcxcode 时退回完整路径。
+func bilibiliMediaIdentityPath(escapedPath string) string {
+	const marker = "/upgcxcode/"
+	if i := strings.Index(escapedPath, marker); i >= 0 {
+		return escapedPath[i+len(marker):]
+	}
+	return escapedPath
+}
+
 // audioMediaCacheKey 缓存键：书 + 媒体对象身份。
 //
 // 身份 = scheme://host/path + 非签名类 query。签名/时效参数（vkey、token、
@@ -96,12 +139,21 @@ func audioMediaCacheKey(bookID, mediaURL string) string {
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	ident := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + u.EscapedPath()
+	host := strings.ToLower(u.Host)
+	bilibili := isBilibiliMediaHost(host)
+	ident := strings.ToLower(u.Scheme) + "://" + host + u.EscapedPath()
+	// B 站 DASH 分片：同一段音频会被签成不同镜像域名（akamai / cosov / szbdyd 等），
+	// 域名换一次就是一条新缓存键，缓存永远命中不了。这里把镜像域名归一成同一个
+	// 身份，只保留 upgcxcode 之后的路径。
+	if bilibili {
+		ident = "bilibili://" + bilibiliMediaIdentityPath(u.EscapedPath())
+	}
 	if u.RawQuery != "" {
 		if q, parseErr := url.ParseQuery(u.RawQuery); parseErr == nil {
 			var kept []string
 			for k, vs := range q {
-				if audioMediaVolatileParams[strings.ToLower(k)] {
+				lower := strings.ToLower(k)
+				if audioMediaVolatileParams[lower] || (bilibili && bilibiliVolatileParams[lower]) {
 					continue
 				}
 				for _, v := range vs {
@@ -203,6 +255,46 @@ func (s *ReaderService) OpenCachedRemoteAudio(bookID, mediaURL string) (*os.File
 // errAudioObjectTooLarge 上游对象超过单章缓存上限（不是可重试的错误）。
 var errAudioObjectTooLarge = errors.New("音源超过缓存上限")
 
+// bilibiliRangeChunk B 站 CDN 分块拉取的单块大小。
+//
+// B 站 2026 年起给音视频 CDN 加了 WAF 规则：只有「带明确结束偏移」的分段
+// 请求才放行（实测 bytes=0-1023 → 206，bytes=100- → 403，不带 Range → 567
+// 的 EdgeOne 拦截页）。整段下载和 bytes=N- 续传这两种形态都被挡，
+// 所以对 B 站音轨只能按固定块大小一块一块地取。
+//
+// 1 MiB 是实测稳的取值：0-65535 / 0-16777215 都是 206，而块越大越容易
+// 撞上传输中途被 reset。块,数多了往返次数增加，取 1 MiB 在两者之间。
+const bilibiliRangeChunk = 1 << 20
+
+// isBilibiliMediaHostExported 供 handler 判断地址是否落在 B 站 CDN 上。
+func IsBilibiliMediaURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return isBilibiliMediaHost(strings.ToLower(u.Host))
+}
+
+// IsBilibiliRangeBlocked 判断这次失败是否属于「B 站 WAF 只放行分块 Range」。
+//
+// 567 是 EdgeOne 的自定义拦截状态码，403 是同一规则在 Akamai 节点上的表现，
+// 401 出现在少数镜像上。都落在 MediaNeedsRefresh 的集合里，与「签名票过期」
+// 无法从状态码上区分，所以判定要连同地址一起看。
+func IsBilibiliRangeBlocked(rawURL string, status int) bool {
+	if !IsBilibiliMediaURL(rawURL) {
+		return false
+	}
+	switch status {
+	case 401, 403, 410, 567:
+		return true
+	default:
+		return false
+	}
+}
+
+// BilibiliRangeChunk B 站分块下载的默认块大小（供 handler 复用）。
+const BilibiliRangeChunk = bilibiliRangeChunk
+
 // NoRetryError 标记「换着花样再试也不会有进展」的失败（例如上游正成批拒绝
 // 签名票、书源根本给不出新票）。带断点续传的下载器收到它会立刻停止，并把
 // Err 原样交给调用方——继续重试只会让播放器多等十几秒，还会让对方更坚定地
@@ -215,9 +307,13 @@ func (e *NoRetryError) Unwrap() error { return e.Err }
 // AudioRangeFetcher 取一次上游音轨响应。
 //
 // rangeHeader 为空表示整段请求；否则形如 "bytes=N-"，用于从断点续传。
-// head 是调用方已经嗅探读过、必须补写回文件的前缀（只有整段请求才有）。
+// head 是调用方已经嗅探读过、必须写回文件的前缀（只有整段请求才有）。
 // 调用方负责在内部完成换票；这里只看状态码和字节。
 type AudioRangeFetcher func(rangeHeader string) (resp *http.Response, head []byte, err error)
+
+// AudioBlockFetcher 按「明确起止偏移」取一段上游音轨，用于 B 站这类只认
+// 有界 Range 的 CDN。返回的 resp 必须是 206（或整段的 200，调用方自行判断）。
+type AudioBlockFetcher func(start, end int64) (*http.Response, error)
 
 // AudioStreamStart 首播直通开始的回调：调用方在这里写响应头与状态码。
 // total 是上游声明的总长度（分块传输时为 -1），contentType 是上游给的类型。
@@ -275,6 +371,158 @@ func (s *ReaderService) DownloadRemoteAudioStreaming(
 		return "", errors.New("直通下载未提供输出目标")
 	}
 	return s.downloadRemoteAudio(ctx, bookID, mediaURL, attempts, fetch, onStart, sink)
+}
+
+// DownloadRemoteAudioBlocks 按固定块大小把远端音轨拉进缓存。
+//
+// 专供「只认有界 Range」的 CDN（B 站）。整段 GET 和 bytes=N- 续传都会被 WAF
+// 拦，所以从 offset 开始按 [offset, offset+chunk) 一块块取，直到拿满 total。
+// 与 downloadRemoteAudio 一样把字节写进 .part，只有长度对齐才原子改名为正式缓存。
+//
+// 块边界从 0 对齐（而不是从 offset 对齐）：这样即使没有 total（上游没给
+// Content-Range 的总长），也能靠「读到的字节数 < 请求的块长」判断到头。
+func (s *ReaderService) DownloadRemoteAudioBlocks(
+	ctx context.Context,
+	bookID, mediaURL string,
+	total int64,
+	chunk int64,
+	fetch AudioBlockFetcher,
+) (string, error) {
+	path := s.RemoteAudioCachePath(bookID, mediaURL)
+	if path == "" {
+		return "", errors.New("音频缓存目录未配置")
+	}
+	if fetch == nil {
+		return "", errors.New("音频下载器未配置")
+	}
+	if chunk <= 0 {
+		chunk = bilibiliRangeChunk
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return "", fmt.Errorf("创建音频缓存目录失败: %w", err)
+	}
+	partPath := path + audioPartialSuffix
+	var offset int64
+	if info, statErr := os.Stat(partPath); statErr == nil && info.Mode().IsRegular() {
+		offset = info.Size()
+		if offset > audioMediaObjectMaxBytes || info.ModTime().Add(audioMediaTTL).Before(time.Now()) {
+			_ = os.Remove(partPath)
+			offset = 0
+		}
+	}
+	file, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY, 0o640)
+	if err != nil {
+		return "", fmt.Errorf("创建音频缓存文件失败: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = file.Close()
+		}
+	}()
+	if _, seekErr := file.Seek(offset, io.SeekStart); seekErr != nil {
+		return "", fmt.Errorf("音频缓存定位失败: %w", seekErr)
+	}
+
+	// 起点直接从分片末尾继续：块边界天然是对齐的（每次成功都写满整块），
+	// 中途失败时 truncate 也回退到块边界。B 站只要求「有明确结束偏移」，
+	// 起点不必是 0。
+	buf := make([]byte, 32<<10)
+	for start := offset; ; {
+		if total > 0 && start >= total {
+			break
+		}
+		end := start + chunk - 1
+		if total > 0 && end >= total {
+			end = total - 1
+		}
+		if end < start {
+			break
+		}
+		resp, fetchErr := fetch(start, end)
+		if fetchErr != nil {
+			var noRetry *NoRetryError
+			if errors.As(fetchErr, &noRetry) {
+				return "", noRetry.Err
+			}
+			return "", fmt.Errorf("分块拉取失败（%d-%d）: %w", start, end, fetchErr)
+		}
+		if resp == nil {
+			return "", errors.New("音源响应为空")
+		}
+		status := resp.StatusCode
+		if status != http.StatusPartialContent && status != http.StatusOK {
+			drainAndClose(resp.Body)
+			return "", fmt.Errorf("音源返回 %d", status)
+		}
+		// 200 说明上游忽略了 Range、回的是整段：落到 start 之前的部分要丢掉。
+		if status == http.StatusOK {
+			if total <= 0 && resp.ContentLength > 0 {
+				total = resp.ContentLength
+			}
+			if start > 0 {
+				if _, skipErr := io.CopyN(io.Discard, resp.Body, start); skipErr != nil {
+					drainAndClose(resp.Body)
+					return "", fmt.Errorf("跳过已下载前缀失败: %w", skipErr)
+				}
+			}
+		} else if crStart, crTotal, ok := parseContentRange(resp.Header.Get("Content-Range")); ok {
+			if crTotal > 0 {
+				total = crTotal
+			}
+			if crStart != start {
+				drainAndClose(resp.Body)
+				// 上游给的区间与请求的不一致：字节没法拼到当前位置，退回重下。
+				_ = file.Truncate(0)
+				return "", fmt.Errorf("音源分块区间不可用（%q）", resp.Header.Get("Content-Range"))
+			}
+		}
+		want := end - start + 1
+		written, writeErr := io.CopyBuffer(file, io.LimitReader(resp.Body, want), buf)
+		drainAndClose(resp.Body)
+		if writeErr != nil {
+			_ = file.Truncate(start)
+			return "", fmt.Errorf("写入音频缓存失败: %w", writeErr)
+		}
+		if written != want {
+			// 这一块没取满：把写到一半的字节丢掉，回到块边界，下次从这块重来。
+			_ = file.Truncate(start)
+			return "", fmt.Errorf("音频分块不完整（%d-%d 只拿到 %d 字节）", start, end, written)
+		}
+		start += written
+		offset = start
+		if checkErr := file.Truncate(offset); checkErr != nil {
+			return "", fmt.Errorf("写入音频缓存失败: %w", checkErr)
+		}
+		if _, seekErr := file.Seek(offset, io.SeekStart); seekErr != nil {
+			return "", fmt.Errorf("音频缓存定位失败: %w", seekErr)
+		}
+		if offset > audioMediaObjectMaxBytes {
+			_ = os.Remove(partPath)
+			return "", fmt.Errorf("%w", errAudioObjectTooLarge)
+		}
+		if total <= 0 && written < chunk {
+			// 没有总长时，只有「读满整块」才能确定后面还有内容。
+			break
+		}
+	}
+	if offset <= 0 {
+		_ = os.Remove(partPath)
+		return "", errors.New("音源内容为空")
+	}
+	if total > 0 && offset != total {
+		return "", fmt.Errorf("音频写入不完整（%d/%d 字节）", offset, total)
+	}
+	if closeErr := file.Close(); closeErr != nil {
+		closed = true
+		return "", fmt.Errorf("写入音频缓存失败: %w", closeErr)
+	}
+	closed = true
+	if renameErr := os.Rename(partPath, path); renameErr != nil {
+		return "", fmt.Errorf("写入音频缓存失败: %w", renameErr)
+	}
+	s.pruneAudioMediaCache()
+	return path, nil
 }
 
 // downloadRemoteAudio 是两种下载模式的共同实现。sink 非空即首播直通模式。

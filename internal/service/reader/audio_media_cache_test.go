@@ -432,3 +432,212 @@ func TestDownloadRemoteAudioStreamingAbortsOnRestart(t *testing.T) {
 type writerFunc func(p []byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// ─── B 站分块下载 ─────────────────────────────────────────────────────────
+
+// TestAudioMediaCacheKeyNormalizesBilibiliMirrors B 站同一段音频会被签成不同
+// 镜像域名、带一整套轮换的签名参数。缓存键必须把这层差异抹掉，否则每次换票
+// 都是一条新缓存，永远命中不了。
+func TestAudioMediaCacheKeyNormalizesBilibiliMirrors(t *testing.T) {
+	a := audioMediaCacheKey("book-1",
+		"https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/17/38177081700/38177081700-1-30280.m4s?e=aaa&deadline=1&upsig=x&trid=t&buvid=b")
+	b := audioMediaCacheKey("book-1",
+		"https://upos-hz-mirrorakam.akamaized.net/upgcxcode/00/17/38177081700/38177081700-1-30280.m4s?e=bbb&deadline=2&upsig=y&trid=u&buvid=c")
+	if a == "" || a != b {
+		t.Fatalf("B 站镜像/换票后应命中同一条缓存: %q vs %q", a, b)
+	}
+	c := audioMediaCacheKey("book-1",
+		"https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/00/17/38177081700/38177081700-1-30280.m4s?e=ccc")
+	if c != a {
+		t.Fatalf("第三种镜像也应折叠到同一键: %q vs %q", c, a)
+	}
+	// 不同 cid 必须区分开。
+	d := audioMediaCacheKey("book-1",
+		"https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/17/38177081736/38177081736-1-30280.m4s?e=aaa")
+	if d == a {
+		t.Fatal("不同 cid 的缓存键不应相同")
+	}
+}
+
+// TestAudioMediaCacheKeyLeavesOtherAkamaiAlone Akamai 是公共 CDN：非 upos 前缀的
+// 地址不属于 B 站，不能被域名归一或签名参数剔除规则波及。
+func TestAudioMediaCacheKeyLeavesOtherAkamaiAlone(t *testing.T) {
+	const host = "https://vod.example-cdn.akamaized.net/audio/a.m4a"
+	a := audioMediaCacheKey("book-1", host+"?e=1&f=1")
+	b := audioMediaCacheKey("book-1", host+"?e=2&f=2")
+	if a == b {
+		t.Fatal("非 B 站的 Akamai 地址仍应按原规则区分参数")
+	}
+	if IsBilibiliMediaURL(host) {
+		t.Fatal("非 B 站的 Akamai 地址不应被识别为 B 站")
+	}
+}
+
+// TestAudioMediaCacheKeyKeepsNonBilibiliFQuery 通用表里没有 f/v 这类短参数：
+// 其它书源可能真的靠它们区分音轨，不能被 B 站规则误伤。
+func TestAudioMediaCacheKeyKeepsNonBilibiliFQuery(t *testing.T) {
+	a := audioMediaCacheKey("book-1", "https://cdn.example.com/a.m4a?f=1")
+	b := audioMediaCacheKey("book-1", "https://cdn.example.com/a.m4a?f=2")
+	if a == b {
+		t.Fatal("非 B 站地址的 f 参数必须参与缓存键")
+	}
+}
+
+// TestIsBilibiliRangeBlocked 只有 B 站 CDN 上的拒绝状态才归为「需要分块」。
+func TestIsBilibiliRangeBlocked(t *testing.T) {
+	const bili = "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/17/1/1-1-30280.m4s"
+	const biliAkamai = "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/00/17/1/1-1-30280.m4s"
+	const other = "https://cdn.example.com/a.m4a"
+	// Akamai 是公共 CDN，非 upos 前缀的地址不属于 B 站。
+	const otherAkamai = "https://download.example-media.com.edgesuite.akamaized.net/a.m4a"
+	for _, code := range []int{401, 403, 410, 567} {
+		if !IsBilibiliRangeBlocked(bili, code) {
+			t.Errorf("B 站 %d 应判定为需要分块", code)
+		}
+		if IsBilibiliRangeBlocked(other, code) {
+			t.Errorf("非 B 站地址 %d 不应判定为需要分块", code)
+		}
+		if IsBilibiliRangeBlocked(otherAkamai, code) {
+			t.Errorf("非 B 站的 Akamai 地址 %d 不应判定为需要分块", code)
+		}
+	}
+	if IsBilibiliRangeBlocked(bili, 404) {
+		t.Error("404 与分块无关")
+	}
+	if !IsBilibiliMediaURL(bili) || !IsBilibiliMediaURL(biliAkamai) {
+		t.Error("B 站镜像应被识别")
+	}
+	if IsBilibiliMediaURL(other) || IsBilibiliMediaURL(otherAkamai) || IsBilibiliMediaURL("https://example.com/x.akamaized.net") {
+		t.Error("非 B 站地址不应被识别为 B 站")
+	}
+}
+
+// TestDownloadRemoteAudioBlocksEndToEnd 分块下载必须按「有明确结束偏移」的
+// 区间取字节，拼起来与上游内容逐字节一致，并且只在长度对齐后才生成正式缓存。
+func TestDownloadRemoteAudioBlocksEndToEnd(t *testing.T) {
+	svc := newAudioDownloadTestService(t)
+	const mediaURL = "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/17/1/1-1-30280.m4s"
+	payload := make([]byte, 5000)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	var ranges []string
+	fetcher := func(start, end int64) (*http.Response, error) {
+		ranges = append(ranges, fmt.Sprintf("%d-%d", start, end))
+		if start < 0 || end < start || end >= int64(len(payload)) {
+			return nil, fmt.Errorf("区间越界 %d-%d", start, end)
+		}
+		chunk := payload[start : end+1]
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Header: http.Header{
+				"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload))},
+			},
+			Body: io.NopCloser(bytes.NewReader(chunk)),
+		}, nil
+	}
+	path, err := svc.DownloadRemoteAudioBlocks(t.Context(), "book-b", mediaURL, -1, 1024, fetcher)
+	if err != nil {
+		t.Fatalf("分块下载失败: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("下载内容不一致: %d vs %d 字节", len(got), len(payload))
+	}
+	if len(ranges) < 5 {
+		t.Fatalf("应分多块取，实际 %v", ranges)
+	}
+	for _, r := range ranges {
+		var s, e int64
+		if _, scanErr := fmt.Sscanf(r, "%d-%d", &s, &e); scanErr != nil || e <= s {
+			t.Fatalf("每块都必须是完整有界区间，实际 %q", r)
+		}
+	}
+}
+
+// TestDownloadRemoteAudioBlocksResumesFromPartial 已有分片时从断点接着取，
+// 不从头重下。
+func TestDownloadRemoteAudioBlocksResumesFromPartial(t *testing.T) {
+	svc := newAudioDownloadTestService(t)
+	const mediaURL = "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/17/2/2-1-30280.m4s"
+	payload := bytes.Repeat([]byte("B"), 3000)
+	partPath := svc.RemoteAudioCachePath("book-c", mediaURL) + audioPartialSuffix
+	if err := os.MkdirAll(filepath.Dir(partPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(partPath, payload[:1024], 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var first string
+	fetcher := func(start, end int64) (*http.Response, error) {
+		if first == "" {
+			first = fmt.Sprintf("%d-%d", start, end)
+		}
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Header: http.Header{
+				"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload))},
+			},
+			Body: io.NopCloser(bytes.NewReader(payload[start : end+1])),
+		}, nil
+	}
+	path, err := svc.DownloadRemoteAudioBlocks(t.Context(), "book-c", mediaURL, int64(len(payload)), 1024, fetcher)
+	if err != nil {
+		t.Fatalf("续传失败: %v", err)
+	}
+	if first != "1024-2047" {
+		t.Fatalf("应从分片末尾续传，实际首块 %q", first)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("续传后内容不一致")
+	}
+}
+
+// TestDownloadRemoteAudioBlocksDropsIncompleteChunk 某一块没取满时必须回退到
+// 块边界、并且不生成正式缓存（否则会下发截断音频）。
+func TestDownloadRemoteAudioBlocksDropsIncompleteChunk(t *testing.T) {
+	svc := newAudioDownloadTestService(t)
+	const mediaURL = "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/17/3/3-1-30280.m4s"
+	payload := bytes.Repeat([]byte("C"), 3000)
+	fetcher := func(start, end int64) (*http.Response, error) {
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		chunk := payload[start : end+1]
+		if start >= 1024 {
+			// 第二块只回一半字节，模拟跨境链路中途断开。
+			chunk = chunk[:len(chunk)/2]
+		}
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Header: http.Header{
+				"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload))},
+			},
+			Body: io.NopCloser(bytes.NewReader(chunk)),
+		}, nil
+	}
+	if _, err := svc.DownloadRemoteAudioBlocks(t.Context(), "book-d", mediaURL, int64(len(payload)), 1024, fetcher); err == nil {
+		t.Fatal("不完整的块应返回错误")
+	}
+	if svc.HasCachedRemoteAudio("book-d", mediaURL) {
+		t.Fatal("不完整的下载不能留下完整缓存")
+	}
+	partPath := svc.RemoteAudioCachePath("book-d", mediaURL) + audioPartialSuffix
+	info, statErr := os.Stat(partPath)
+	if statErr != nil {
+		return // 分片被清掉也可以接受
+	}
+	if info.Size() != 1024 {
+		t.Fatalf("分片应回退到块边界 1024，实际 %d", info.Size())
+	}
+}

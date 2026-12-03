@@ -1150,6 +1150,13 @@ func handleCachedReaderAudio(
 		c.String(http.StatusBadGateway, "音频缓存不可用")
 		return
 	}
+	// B 站 CDN 只放行有界 Range：整段 GET 回 567（EdgeOne 拦截页）、bytes=N-
+	// 回 403。所以这条链路必须走分块下载，先把整章落到本地缓存再按 Range 下发，
+	// 不能用下面那套「边下边发 / 开放区间」的路径。
+	if readerAudioNeedsBlockMode(rawURL) {
+		handleBilibiliReaderAudio(c, svc, book, bookID, rawURL, headers, cacheKey)
+		return
+	}
 	rangeHeader := strings.TrimSpace(c.GetHeader("Range"))
 	unlock, locked := readerAudioStreamLocks.LockWait(cacheKey, readerAudioLockWait)
 	if locked {
@@ -1199,6 +1206,73 @@ func handleCachedReaderAudio(
 	}
 	serveCachedReaderAudio(c, f, info, rawURL)
 }
+
+// handleBilibiliReaderAudio B 站音轨的专用路径：分块下载整章 → 本地按 Range 下发。
+//
+// 为什么不复用 handleCachedReaderAudio 的三条边下边发路径：
+//
+//	B 站 2026 年起的 WAF 规则只放行「带明确结束偏移」的 Range 请求。实测同一
+//	条直链：不带 Range → 567（EdgeOne 拦截页），bytes=100- → 403，
+//	bytes=0-1023 → 206。前两条正是那套路径发出的形态（整段 GET 与 bytes=N-），
+//	所以只能先把整章按 1MiB 块拉全，再像本地文件一样下发。
+//
+// 代价是首播要等整章下完（一章 20–30MB，跨境约几秒到十几秒）。缓存命中后
+// 拖动、续播、重试都读本地文件，同一本书听第二遍是零等待。
+//
+// 并发策略与通用路径一致：同一章同时只允许一个写入者，等不到写锁的请求
+// 直接 503 让播放器稍后重试，避免两个请求同时写坏分片。
+func handleBilibiliReaderAudio(
+	c *gin.Context,
+	svc *service.Container,
+	book *model.ReaderBook,
+	bookID, rawURL string,
+	headers map[string]string,
+	cacheKey string,
+) {
+	unlock, locked := readerAudioStreamLocks.LockWait(cacheKey, readerAudioLockWait)
+	if !locked {
+		c.Header("Retry-After", "1")
+		c.String(http.StatusServiceUnavailable, "音频正在准备，请稍后重试")
+		return
+	}
+	defer unlock()
+	// 排队期间前一个请求可能已经把整章下完：直接下发本地文件。
+	if f, info, ok := svc.Reader.OpenCachedRemoteAudio(bookID, rawURL); ok {
+		defer f.Close()
+		serveCachedReaderAudio(c, f, info, rawURL)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), readerBilibiliAudioTimeout)
+	defer cancel()
+	cachePath, err := svc.Reader.DownloadRemoteAudioBlocks(
+		ctx, bookID, rawURL, -1, reader.BilibiliRangeChunk,
+		readerMediaBlockFetcher(ctx, svc, book, bookID, rawURL, headers),
+	)
+	if err != nil {
+		if svc.Log != nil {
+			svc.Log.Warn("reader B站音频分块下载失败", zap.String("book", bookID), zap.Error(err))
+		}
+		c.String(http.StatusBadGateway, "音频拉取失败: %s", err.Error())
+		return
+	}
+	f, err := os.Open(cachePath) // #nosec G304 -- 路径由服务端哈希生成
+	if err != nil {
+		c.String(http.StatusBadGateway, "音频缓存不可用: %s", err.Error())
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		c.String(http.StatusBadGateway, "音频缓存不可用: %s", err.Error())
+		return
+	}
+	serveCachedReaderAudio(c, f, fi, rawURL)
+}
+
+// readerBilibiliAudioTimeout 单章分块下载的时限。一章 20–30MB 跨境约 5–15 秒，
+// 给到 3 分钟足够覆盖慢链路，又不至于让播放器无限转圈。
+const readerBilibiliAudioTimeout = 3 * time.Minute
 
 // serveReaderAudioRange 区间直通：把客户端请求的那一段从上游边下边发。
 //
@@ -1594,6 +1668,41 @@ func downloadReaderAudioToCache(
 	_, err := svc.Reader.DownloadRemoteAudio(ctx, bookID, rawURL, readerAudioCacheAttempts,
 		readerAudioFetchFunc(ctx, svc, book, bookID, rawURL, headers))
 	return err
+}
+
+// readerMediaBlockFetcher 把带换票重试的媒体拉取适配成「按有界 Range 取一块」。
+//
+// B 站这类只认有界 Range 的 CDN 用它分块下载。注意这里不接受开放区间：
+// bytes=N- 会被同一个 WAF 直接挡回 403，所以必须给出结束偏移。
+func readerMediaBlockFetcher(
+	ctx context.Context,
+	svc *service.Container,
+	book *model.ReaderBook,
+	bookID, rawURL string,
+	headers map[string]string,
+) reader.AudioBlockFetcher {
+	return func(start, end int64) (*http.Response, error) {
+		rangeHeader := fmt.Sprintf("bytes=%d-%d", start, end)
+		out, fetchErr := fetchReaderMediaResilient(ctx, svc, book, rawURL, rangeHeader, headers, false)
+		if fetchErr != nil {
+			if isReaderMediaNoRetry(fetchErr) {
+				return nil, &reader.NoRetryError{Err: fetchErr}
+			}
+			return nil, fetchErr
+		}
+		if out == nil || out.resp == nil {
+			return nil, fmt.Errorf("音源响应为空")
+		}
+		return out.resp, nil
+	}
+}
+
+// readerAudioNeedsBlockMode 判断这条音轨是否必须按块拉取（上游只认有界 Range）。
+//
+// 只在 B 站 CDN 上启用：其它源（腾讯音乐、自建面板）都支持整段 GET 与
+// bytes=N- 续传，改成 1MiB 分块只会让往返次数变多。
+func readerAudioNeedsBlockMode(rawURL string) bool {
+	return reader.IsBilibiliMediaURL(rawURL)
 }
 
 // isReaderMediaNoRetry 判断这次失败是否「换个花样重试也没用」。
