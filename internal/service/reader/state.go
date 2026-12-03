@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/truewhile/MeBox/internal/model"
 	"github.com/truewhile/MeBox/internal/service/reader/rule"
@@ -15,7 +16,11 @@ import (
 // 使登录态在服务端重启后依然有效。
 
 // sourceState 实现 rule.SourceState，按书源 URL 读写 ReaderSourceState。
-// 写入是"读-改-写"：一次性把四个字段整体落库，保证并发下不丢字段。
+//
+// 落库按字段进行：一次 flush 只写真正变过的列。早期是「整行覆盖」，
+// 每个请求带着自己开始时的快照，只要 Cookie 有变化就会把快照里的另外三个
+// 字段一起写回——设置页刚保存的源变量会被随后结束的慢请求（章节预取/听书/
+// 搜索）用旧快照覆盖掉，表现为「设置生效过，之后又变回默认」。
 type sourceState struct {
 	svc       *ReaderService
 	ctx       context.Context
@@ -36,8 +41,20 @@ type sourceState struct {
 	// uiRefresh 书源通过 java.reLoginView / refreshExplore / upLoginData
 	// 请求重新渲染登录表单（对应 legado 直接操作对话框控件）。
 	uiRefresh bool
-	dirty     bool
+
+	// 脏标记按字段分开，flush 只更新标脏的列。
+	variableDirty    bool
+	loginInfoDirty   bool
+	loginHeaderDirty bool
+	// cookieDirty 受 cookieMu 保护。cookieGen 在每次 Cookie 变更时自增，
+	// flush 写库期间若又有 Cookie 写入（浏览器面板的代理请求是并发的），
+	// 写完后不能把新的脏标记一起清掉。
+	cookieDirty bool
+	cookieGen   uint64
 }
+
+// sourceStateFlushTimeout 状态落库超时。写库不跟随请求取消，单独限时。
+const sourceStateFlushTimeout = 5 * time.Second
 
 // newSourceState 载入指定书源的会话状态（含解密）。
 func (s *ReaderService) newSourceState(ctx context.Context, sourceURL string) *sourceState {
@@ -68,7 +85,7 @@ func (st *sourceState) SetVariable(v string) {
 		return
 	}
 	st.variable = v
-	st.dirty = true
+	st.variableDirty = true
 }
 
 // GetVariableKey / SetVariableKey 以键为单位读写源变量 map，
@@ -108,7 +125,7 @@ func (st *sourceState) SetLoginInfo(v string) {
 		return
 	}
 	st.loginInfo = v
-	st.dirty = true
+	st.loginInfoDirty = true
 }
 
 func (st *sourceState) GetLoginHeader() string { return st.loginHeader }
@@ -118,7 +135,7 @@ func (st *sourceState) SetLoginHeader(v string) {
 		return
 	}
 	st.loginHeader = v
-	st.dirty = true
+	st.loginHeaderDirty = true
 }
 
 func (st *sourceState) GetCookie(rawURL string) string { return st.GetCookieKey(rawURL, "") }
@@ -157,7 +174,8 @@ func (st *sourceState) SetCookie(rawURL, cookie string) {
 		return
 	}
 	st.cookies[domain] = merged
-	st.dirty = true
+	st.cookieDirty = true
+	st.cookieGen++
 }
 
 func (st *sourceState) RemoveCookie(rawURL string) {
@@ -171,7 +189,8 @@ func (st *sourceState) RemoveCookie(rawURL string) {
 		return
 	}
 	delete(st.cookies, domain)
-	st.dirty = true
+	st.cookieDirty = true
+	st.cookieGen++
 }
 
 func (st *sourceState) Toast(msg string) { st.toasts = append(st.toasts, msg) }
@@ -209,32 +228,98 @@ func (st *sourceState) OpenBrowser(url, title string) {
 }
 
 // flush 把累积状态落库（登录信息与 Cookie 加密存储）。
+//
+// 只写标脏的字段，并且不跟随发起请求的 context：设置页这些操作的结果是在
+// 登录请求的尾段保存的，用户点完「完成」马上关面板/切页会让客户端取消请求，
+// 用原 ctx 落库会直接失败（只留一条 warn），设置就被静默丢掉。
 func (st *sourceState) flush() {
-	if !st.dirty || st.svc == nil || st.svc.repo == nil || st.sourceURL == "" {
+	if st.svc == nil || st.svc.repo == nil || st.sourceURL == "" {
 		return
 	}
-	st.cookieMu.Lock()
-	cookiesJSON := ""
-	if len(st.cookies) > 0 {
-		if b, err := json.Marshal(st.cookies); err == nil {
-			cookiesJSON = string(b)
-		}
+	fields, cookieGen := st.dirtyFields()
+	if len(fields) == 0 {
+		return
 	}
-	st.cookieMu.Unlock()
-	rec := &model.ReaderSourceState{
-		SourceURL:   st.sourceURL,
-		Variable:    st.variable,
-		LoginInfo:   st.svc.encrypt(st.loginInfo),
-		LoginHeader: st.svc.encrypt(st.loginHeader),
-		Cookies:     st.svc.encrypt(cookiesJSON),
+	base := st.ctx
+	if base == nil {
+		base = context.Background()
 	}
-	if err := st.svc.repo.SaveSourceState(st.ctx, rec); err != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(base), sourceStateFlushTimeout)
+	defer cancel()
+
+	found, err := st.svc.repo.UpdateSourceStateFields(ctx, st.sourceURL, fields)
+	if err == nil && !found {
+		// 还没有状态行：用当前快照整行插入。
+		err = st.svc.repo.SaveSourceState(ctx, &model.ReaderSourceState{
+			SourceURL:   st.sourceURL,
+			Variable:    st.variable,
+			LoginInfo:   st.svc.encrypt(st.loginInfo),
+			LoginHeader: st.svc.encrypt(st.loginHeader),
+			Cookies:     st.svc.encrypt(st.cookiesJSON()),
+		})
+	}
+	if err != nil {
 		if st.svc.log != nil {
 			st.svc.log.Warn("reader: 保存书源会话状态失败: " + err.Error())
 		}
 		return
 	}
-	st.dirty = false
+	st.clearDirty(cookieGen)
+}
+
+// dirtyFields 组装需要落库的字段快照；返回的 cookieGen 用于写成功后判断
+// 期间是否有新的 Cookie 变更。
+func (st *sourceState) dirtyFields() (map[string]any, uint64) {
+	fields := map[string]any{}
+	if st.variableDirty {
+		fields["variable"] = st.variable
+	}
+	if st.loginInfoDirty {
+		fields["login_info"] = st.svc.encrypt(st.loginInfo)
+	}
+	if st.loginHeaderDirty {
+		fields["login_header"] = st.svc.encrypt(st.loginHeader)
+	}
+	var cookieGen uint64
+	st.cookieMu.Lock()
+	if st.cookieDirty {
+		fields["cookies"] = st.svc.encrypt(st.cookiesJSONLocked())
+		cookieGen = st.cookieGen
+	}
+	st.cookieMu.Unlock()
+	return fields, cookieGen
+}
+
+// clearDirty 落库成功后清脏标记；Cookie 在这期间又有变化时保留脏标记，
+// 让下一次 flush 再写一次。
+func (st *sourceState) clearDirty(cookieGen uint64) {
+	st.variableDirty = false
+	st.loginInfoDirty = false
+	st.loginHeaderDirty = false
+	st.cookieMu.Lock()
+	if st.cookieGen == cookieGen {
+		st.cookieDirty = false
+	}
+	st.cookieMu.Unlock()
+}
+
+// cookiesJSON 返回 Cookie 表的 JSON 串（内部加锁）。
+func (st *sourceState) cookiesJSON() string {
+	st.cookieMu.Lock()
+	defer st.cookieMu.Unlock()
+	return st.cookiesJSONLocked()
+}
+
+// cookiesJSONLocked 的调用方需持有 cookieMu。
+func (st *sourceState) cookiesJSONLocked() string {
+	if len(st.cookies) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(st.cookies)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // snapshotCookies 返回 Cookie 副本（domain → cookie 串）。
@@ -256,7 +341,8 @@ func (st *sourceState) clearCookies() {
 		return
 	}
 	st.cookies = map[string]string{}
-	st.dirty = true
+	st.cookieDirty = true
+	st.cookieGen++
 }
 
 // CookieForRequest 返回应附加到该请求的 Cookie 串：
