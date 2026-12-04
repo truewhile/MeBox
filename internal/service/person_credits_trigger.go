@@ -1,7 +1,8 @@
 // 本文件负责「什么时候采人员」：PersonSyncService 只做采集与落库，
-// 触发点集中在三条写库路径上——
+// 触发点集中在四条写库路径上——
 //
 //	刮削写库成功   → 后台采集一次并补简介（cast 会变，重抓要刷新）
+//	NFO 入库成功   → 后台把 <actor> 灌进 persons / media_people（中文角色名来源）
 //	整理/重识别    → 只在 media_people 为空时补采（避免整季几百集重复拉同一个 TMDb 条目）
 //	扫描结束       → 批量补采历史遗留的「已匹配但没有演职员」的行
 //
@@ -38,6 +39,9 @@ const (
 	// personBackfillTimeout 是整批补采的后台超时：200 条 × 一次详情请求，
 	// 远大于单条媒体的 60s，但必须有个上限防止后台任务永远占着限流器。
 	personBackfillTimeout = 30 * time.Minute
+	// personLocalActorsTimeout 是单条媒体「NFO 演员入库」的后台超时。
+	// 这条路径全是本地数据库写入、没有网络请求，30s 只是防呆上限。
+	personLocalActorsTimeout = 30 * time.Second
 )
 
 // ErrMediaWithoutTMDbID 表示媒体行还没有 tm_db_id，没有可采集的来源。
@@ -161,6 +165,64 @@ func (s *ScraperService) scheduleMediaCreditsSyncIfMissing(ctx context.Context, 
 		}
 		s.runMediaCreditsSyncTask(taskCtx, mediaID, tmdbID, mediaType)
 	})
+}
+
+// scheduleLocalPeopleSync 异步把一条媒体的 NFO 演员灌进人员库，绝不阻塞扫描。
+//
+// 调用时机：扫描把媒体行写库成功后。mediaID 由调用方给出；批量新建路径上
+// media.ID 可能还没回填，这时退回按 path 查 id，保证「行确实已经落库」。
+// 这条路径只读 NFO、只写本地库，不依赖 TMDb key，失败也只 warn：
+// 人员信息是附加项，不能影响扫描结果。
+func (s *ScraperService) scheduleLocalPeopleSync(ctx context.Context, mediaID, path string, actors []nfoActor) {
+	if s == nil || s.persons == nil || len(actors) == 0 {
+		return
+	}
+	mediaID = strings.TrimSpace(mediaID)
+	path = strings.TrimSpace(path)
+	if mediaID == "" && (path == "" || s.repo == nil || s.repo.DB == nil) {
+		return
+	}
+	base := context.WithoutCancel(ctx)
+	helper.Go(s.log, "scraper.localPeople", func() {
+		taskCtx, cancel := context.WithTimeout(base, personLocalActorsTimeout)
+		defer cancel()
+		id := mediaID
+		if id == "" {
+			id = s.mediaIDByPath(taskCtx, path)
+			if id == "" {
+				return
+			}
+		}
+		res, err := s.persons.SyncLocalPeople(taskCtx, id, actors)
+		if err != nil {
+			s.log.Warn("入库 NFO 演员失败",
+				zap.String("media_id", id),
+				zap.String("path", path),
+				zap.Error(err))
+			return
+		}
+		if res.Cast > 0 {
+			s.log.Debug("入库 NFO 演员完成",
+				zap.String("media_id", id),
+				zap.Int("cast", res.Cast))
+		}
+	})
+}
+
+// mediaIDByPath 按媒体路径取主键，查不到返回空串。
+//
+// 只为批量新建路径兜底：那条路径上 media 结构体是复制进 CreateInBatches 的，
+// 调用方手里的 media.ID 可能还是空值。
+func (s *ScraperService) mediaIDByPath(ctx context.Context, path string) string {
+	if s == nil || s.repo == nil || s.repo.DB == nil || strings.TrimSpace(path) == "" {
+		return ""
+	}
+	var row struct{ ID string }
+	if err := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
+		Select("id").Where("path = ?", path).Take(&row).Error; err != nil {
+		return ""
+	}
+	return row.ID
 }
 
 // mediaPeopleBackfillRow 是补采扫描需要的字段，避免把整行 Media 拉出来。

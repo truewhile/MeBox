@@ -29,6 +29,9 @@ func metadataFromDoc(doc *nfoDocument, baseDir string, seriesLike bool) *LocalMe
 		Countries:    joinNFOValues(doc.Countries),
 		Languages:    joinNFOValues(doc.Languages),
 		HasNFO:       true,
+		// 演职员原样带下去给扫描入库用（persons / media_people 的中文角色名来源），
+		// 不参与任何元数据字段的推导。
+		Actors: doc.Actors,
 	}
 	if nfoIsEpisodeDetails(doc) {
 		meta.EpisodeTitle = cleanXMLText(doc.Title)
@@ -122,6 +125,12 @@ func mergeEpisodeMetadata(dst, episode *LocalMetadata, doc *nfoDocument) {
 	}
 	if episode.EpisodeNum > 0 {
 		dst.EpisodeNum = episode.EpisodeNum
+	}
+	// 演职员只用于入库 persons / media_people，不参与元数据下发。
+	// 单集 NFO 的 <actor> 比 tvshow.nfo 更贴近这一集的实际情况，非空时覆盖
+	// 整剧级列表；整剧级没有而单集有时也要能带下来。
+	if len(episode.Actors) > 0 {
+		dst.Actors = episode.Actors
 	}
 	// 题材/地区/语言为整剧级,单集 NFO 偶尔携带时仅在整剧未提供时回填。
 	if dst.Genres == "" && episode.Genres != "" {
