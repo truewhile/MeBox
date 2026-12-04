@@ -42,6 +42,14 @@ const (
 	// personLocalActorsTimeout 是单条媒体「NFO 演员入库」的后台超时。
 	// 这条路径全是本地数据库写入、没有网络请求，30s 只是防呆上限。
 	personLocalActorsTimeout = 30 * time.Second
+	// personLocalBackfillLimit / personLocalBackfillConcurrency 限制「老库补
+	// NFO 演员」的规模：单次最多 100 条、并发 2，剩下的留给下一次扫描。
+	// 100 条的 NFO 读取是纯磁盘操作，不需要 TMDb 限流。
+	personLocalBackfillLimit       = 100
+	personLocalBackfillConcurrency = 2
+	// personLocalBackfillTimeout 是整批补采的后台超时：100 条 ×（一次 NFO 读取
+	// + 几条 upsert），10 分钟是防呆上限，不是预期耗时。
+	personLocalBackfillTimeout = 10 * time.Minute
 )
 
 // ErrMediaWithoutTMDbID 表示媒体行还没有 tm_db_id，没有可采集的来源。
@@ -205,6 +213,30 @@ func (s *ScraperService) scheduleLocalPeopleSync(ctx context.Context, mediaID, p
 			s.log.Debug("入库 NFO 演员完成",
 				zap.String("media_id", id),
 				zap.Int("cast", res.Cast))
+		}
+	})
+}
+
+// scheduleLocalPeopleBackfill 异步跑一次「老库补 NFO 演员」，扫描结束后调用。
+//
+// 为什么要有这一趟：扫描对「文件没变」的行整条跳过，这些行永远不会经过写库
+// 后的 after 回调，NFO 里的演员就永远进不了人员库。补过的行已经有本地关系，
+// 下一趟自动落选，所以重复扫描不会重复写入。失败只 warn：扫描主结果不受影响。
+func (s *ScraperService) scheduleLocalPeopleBackfill(ctx context.Context) {
+	if s == nil || s.persons == nil || s.repo == nil || s.repo.Person == nil {
+		return
+	}
+	base := context.WithoutCancel(ctx)
+	helper.Go(s.log, "scraper.localPeopleBackfill", func() {
+		taskCtx, cancel := context.WithTimeout(base, personLocalBackfillTimeout)
+		defer cancel()
+		filled, err := s.BackfillLocalPeople(taskCtx, personLocalBackfillLimit)
+		if err != nil {
+			s.log.Warn("扫描后补采 NFO 演员失败", zap.Error(err))
+			return
+		}
+		if filled > 0 {
+			s.log.Info("扫描后补采 NFO 演员完成", zap.Int("media", filled))
 		}
 	})
 }

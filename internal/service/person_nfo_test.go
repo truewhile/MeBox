@@ -2,10 +2,16 @@ package service
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/glebarez/sqlite"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/truewhile/MeBox/internal/config"
 	"github.com/truewhile/MeBox/internal/model"
@@ -270,6 +276,255 @@ func TestSyncLocalPeopleKeepsTMDBRelations(t *testing.T) {
 	// 被清掉的关系不留孤儿人员行（人员行本身不删，只删关系）。
 	if got := countRows(t, db, &model.Person{}); got != 3 {
 		t.Fatalf("persons = %d, want 3（人员行不在清理范围内）", got)
+	}
+}
+
+// newLocalPeopleBackfillFixture 起一套「扫描收尾补采」需要的服务：内存库 +
+// 人员服务 + 挂在 scraper 上的补采入口。
+//
+// 库必须是 shared cache 的具名内存库并限成单连接：补采会并发 2 跑 goroutine，
+// 默认的 :memory: 每条连接一份空库，后台任务会看到「no such table」。
+// 补采只读本地 NFO、只写本地库，所以不注入 TMDb 假服务；provider 仍然塞一个空
+// key 的实例，避免 scraper 内部别的方法在 nil 上解引用。
+func newLocalPeopleBackfillFixture(t *testing.T) (*ScraperService, *PersonSyncService, *gorm.DB) {
+	t.Helper()
+	name := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
+	db, err := gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sql db: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.AutoMigrate(model.AllModels()...); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	repos := repository.New(db)
+	log := zap.NewNop()
+	cfg := &config.Config{}
+	persons := NewPersonSyncService(cfg, log, repos)
+	persons.limiter = newTMDbRateLimiter(0)
+	scraper := NewScraperService(cfg, log, repos, NewTMDbProvider(cfg, log, nil), nil, nil, nil, NewHub(log)).
+		SetPersonSync(persons)
+	return scraper, persons, db
+}
+
+// seedBackfillMedia 建一条可用媒体行，返回落库后的整行。
+func seedBackfillMedia(t *testing.T, db *gorm.DB, libID, path, title string) model.Media {
+	t.Helper()
+	media := model.Media{
+		LibraryID:         libID,
+		Title:             title,
+		Path:              path,
+		ScrapeStatus:      "matched",
+		AvailabilityState: "available",
+	}
+	if err := db.Create(&media).Error; err != nil {
+		t.Fatalf("create media %s: %v", title, err)
+	}
+	return media
+}
+
+// writeMovieNFOSidecar 在 mediaPath 旁边写一份同名 NFO（演员条目按 name/role 依次写入）。
+//
+// 文件名必须走 nfoPath：NFO 与视频共享词干（Target (2020).mkv → Target (2020).nfo），
+// 不是「整段文件名 + .nfo」，写错名字就会落到 findMovieNFO 的 glob 兜底上。
+func writeMovieNFOSidecar(t *testing.T, mediaPath string, actors [][2]string) {
+	t.Helper()
+	dir := filepath.Dir(mediaPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	body := `<?xml version="1.0" encoding="UTF-8"?><movie><title>补采测试</title><year>2020</year>`
+	for _, actor := range actors {
+		body += "<actor><name>" + actor[0] + "</name><role>" + actor[1] + "</role></actor>"
+	}
+	body += "</movie>"
+	if err := os.WriteFile(nfoPath(mediaPath), []byte(body), 0o644); err != nil {
+		t.Fatalf("write nfo: %v", err)
+	}
+	// 媒体文件本身也要存在：真实库里 NFO 永远跟着一个视频文件，扫描的
+	// findMovieNFO 也只在 NFO 与视频同目录时才认为它是 sidecar。
+	if err := os.WriteFile(mediaPath, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write media file: %v", err)
+	}
+}
+
+// TestScanFinishSchedulesLocalPeopleBackfill 覆盖接线：扫描收尾必须真的排一次
+// 老库补采（finishLocalLibraryScan → scheduleLocalPeopleBackfill →
+// BackfillLocalPeople），而不是只有手动调用才能补。
+func TestScanFinishSchedulesLocalPeopleBackfill(t *testing.T) {
+	scraper, _, db := newLocalPeopleBackfillFixture(t)
+	root := t.TempDir()
+	log := zap.NewNop()
+	scanner := NewScannerService(&config.Config{}, log, repository.New(db), NewHub(log), nil, scraper)
+
+	lib := model.Library{Name: "电影", Path: root, Type: "movie", Enabled: true}
+	if err := db.Create(&lib).Error; err != nil {
+		t.Fatalf("create library: %v", err)
+	}
+	path := filepath.Join(root, "Legacy (2018)", "Legacy (2018).mkv")
+	media := seedBackfillMedia(t, db, lib.ID, path, "Legacy")
+	writeMovieNFOSidecar(t, path, [][2]string{{"姜武", "王永章"}})
+
+	// 直接跑收尾逻辑：老库的行不会被 ingest 处理（文件没变），只能靠这一趟。
+	scanner.finishLocalLibraryScan(context.Background(), &lib, &ScanResult{LibraryID: lib.ID}, false)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var rels int64
+		if err := db.Model(&model.MediaPerson{}).Where("media_id = ?", media.ID).Count(&rels).Error; err != nil {
+			t.Fatalf("count relations: %v", err)
+		}
+		if rels > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("扫描收尾没有触发老库补采（media_people 仍为 0）")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if rel := loadCastRelation(t, db, media.ID); rel.Role != "王永章" {
+		t.Fatalf("role = %q, want 王永章（中文角色名）", rel.Role)
+	}
+}
+
+// TestBackfillLocalPeopleFillsOnlyNFORows 覆盖补采的筛选口径：已有本地关系的、
+// 没有 NFO 的都不该被动，只有「有 NFO 但没有本地人员关系」的那条被补，
+// 且角色名是 NFO 里的中文。
+func TestBackfillLocalPeopleFillsOnlyNFORows(t *testing.T) {
+	scraper, persons, db := newLocalPeopleBackfillFixture(t)
+	root := t.TempDir()
+	lib := model.Library{Name: "电影", Path: root, Type: "movie", Enabled: true}
+	if err := db.Create(&lib).Error; err != nil {
+		t.Fatalf("create library: %v", err)
+	}
+
+	// ① 已经有本地人员关系的行（模拟「这条通道上线后新扫进来的」）。
+	alreadyPath := filepath.Join(root, "Already (2019)", "Already (2019).mkv")
+	already := seedBackfillMedia(t, db, lib.ID, alreadyPath, "Already")
+	if _, err := persons.SyncLocalPeople(context.Background(), already.ID, []nfoActor{{Name: "旧演员", Role: "旧角色"}}); err != nil {
+		t.Fatalf("seed local people: %v", err)
+	}
+
+	// ② 没有 NFO 的行。
+	noNFOPath := filepath.Join(root, "NoNFO (2021)", "NoNFO (2021).mkv")
+	noNFO := seedBackfillMedia(t, db, lib.ID, noNFOPath, "NoNFO")
+
+	// ③ 有 NFO、但一个本地关系都没有的行（老库的典型形态）。
+	targetPath := filepath.Join(root, "Target (2020)", "Target (2020).mkv")
+	target := seedBackfillMedia(t, db, lib.ID, targetPath, "Target")
+	writeMovieNFOSidecar(t, targetPath, [][2]string{{"张三", "李四"}, {"王五", "赵六"}})
+
+	filled, err := scraper.BackfillLocalPeople(context.Background(), 100)
+	if err != nil {
+		t.Fatalf("backfill local people: %v", err)
+	}
+	if filled != 1 {
+		t.Fatalf("filled = %d, want 1（只补有 NFO 的那条）", filled)
+	}
+
+	// 目标媒体补到 2 条 cast，角色名是中文。
+	var targetRels []model.MediaPerson
+	if err := db.Where("media_id = ?", target.ID).Order("billing_order ASC").Find(&targetRels).Error; err != nil {
+		t.Fatalf("load target relations: %v", err)
+	}
+	if len(targetRels) != 2 {
+		t.Fatalf("target media_people = %d, want 2", len(targetRels))
+	}
+	if targetRels[0].Role != "李四" || targetRels[1].Role != "赵六" {
+		t.Fatalf("角色名不是中文: %#v", targetRels)
+	}
+
+	// 另外两条一条关系都没多出来。
+	for _, id := range []string{already.ID, noNFO.ID} {
+		var n int64
+		db.Model(&model.MediaPerson{}).Where("media_id = ?", id).Count(&n)
+		want := int64(0)
+		if id == already.ID {
+			want = 1
+		}
+		if n != want {
+			t.Fatalf("media %s 的关系行 = %d, want %d", id, n, want)
+		}
+	}
+	// 人员行：旧演员 + 张三 + 王五。
+	if got := countRows(t, db, &model.Person{}); got != 3 {
+		t.Fatalf("persons = %d, want 3", got)
+	}
+}
+
+// TestBackfillLocalPeopleRespectsLimit 覆盖单次上限：候选 5 条、limit=2 时
+// 只处理 2 条，其余留到下一次扫描。
+func TestBackfillLocalPeopleRespectsLimit(t *testing.T) {
+	scraper, _, db := newLocalPeopleBackfillFixture(t)
+	root := t.TempDir()
+	lib := model.Library{Name: "电影", Path: root, Type: "movie", Enabled: true}
+	if err := db.Create(&lib).Error; err != nil {
+		t.Fatalf("create library: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		path := filepath.Join(root, "Candidate", "candidate-"+string(rune('a'+i))+".mkv")
+		seedBackfillMedia(t, db, lib.ID, path, "candidate-"+string(rune('a'+i)))
+		writeMovieNFOSidecar(t, path, [][2]string{{"张三", "李四"}})
+	}
+
+	filled, err := scraper.BackfillLocalPeople(context.Background(), 2)
+	if err != nil {
+		t.Fatalf("backfill local people: %v", err)
+	}
+	if filled != 2 {
+		t.Fatalf("filled = %d, want 2（limit 生效）", filled)
+	}
+	var withPeople int64
+	if err := db.Model(&model.MediaPerson{}).
+		Distinct("media_id").Count(&withPeople).Error; err != nil {
+		t.Fatalf("count media with relations: %v", err)
+	}
+	if withPeople != 2 {
+		t.Fatalf("有人员关系的媒体 = %d, want 2", withPeople)
+	}
+
+	// 下一次扫描再补剩下的 3 条，总数到 5。
+	filled, err = scraper.BackfillLocalPeople(context.Background(), 2)
+	if err != nil {
+		t.Fatalf("backfill local people #2: %v", err)
+	}
+	if filled != 2 {
+		t.Fatalf("filled #2 = %d, want 2", filled)
+	}
+}
+
+// TestBackfillLocalPeopleIdempotent 覆盖幂等：同一批媒体补两次，人员行与关系行
+// 都不增加。
+func TestBackfillLocalPeopleIdempotent(t *testing.T) {
+	scraper, _, db := newLocalPeopleBackfillFixture(t)
+	root := t.TempDir()
+	lib := model.Library{Name: "电影", Path: root, Type: "movie", Enabled: true}
+	if err := db.Create(&lib).Error; err != nil {
+		t.Fatalf("create library: %v", err)
+	}
+	path := filepath.Join(root, "Once (2020)", "Once (2020).mkv")
+	seedBackfillMedia(t, db, lib.ID, path, "Once")
+	writeMovieNFOSidecar(t, path, [][2]string{{"张三", "李四"}, {"王五", "赵六"}})
+
+	for i := 0; i < 2; i++ {
+		if _, err := scraper.BackfillLocalPeople(context.Background(), 100); err != nil {
+			t.Fatalf("backfill local people #%d: %v", i+1, err)
+		}
+	}
+
+	if got := countRows(t, db, &model.Person{}); got != 2 {
+		t.Fatalf("persons = %d, want 2（补过的行不该重复补）", got)
+	}
+	if got := countRows(t, db, &model.MediaPerson{}); got != 2 {
+		t.Fatalf("media_people = %d, want 2", got)
 	}
 }
 

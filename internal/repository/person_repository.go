@@ -351,6 +351,37 @@ func (r *PersonRepository) DeleteLocalMediaPeopleExcept(ctx context.Context, med
 	return result.RowsAffected, nil
 }
 
+// ListMediaIDsWithoutLocalPeople 返回「没有任何 person.source='local' 关系」的
+// 可用媒体 id，按 updated_at 倒序取 limit 条。
+//
+// 给扫描收尾的补采用：老库在这条通道上线之前就扫完了，文件没变、扫描会整条
+// 跳过，于是 NFO 里的演员永远进不了人员库。这个查询只挑「一个本地人员关系都
+// 没有」的媒体，补过的行因为已经有 source='local' 的关系自然落选，所以同一部
+// 片不会被重复补。
+//
+// 刻意不 JOIN media_people 再 GROUP BY：NOT EXISTS 走 media_people(media_id)
+// 索引逐行探测，比先聚合再关联省内存；只取 id 是因为调用方还要自己读 NFO。
+func (r *PersonRepository) ListMediaIDsWithoutLocalPeople(ctx context.Context, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	ids := make([]string, 0, limit)
+	err := r.db.WithContext(ctx).Model(&model.Media{}).
+		Where("availability_state = ?", "available").
+		Where(`NOT EXISTS (
+			SELECT 1 FROM media_people AS mp
+			JOIN persons AS p ON p.id = mp.person_id
+			WHERE mp.media_id = media.id AND p.source = ?
+		)`, model.PersonSourceLocal).
+		Order("updated_at DESC").
+		Limit(limit).
+		Pluck("id", &ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("list media without local people: %w", err)
+	}
+	return ids, nil
+}
+
 // PersonCredit 是「人员 → 作品」的读模型，供人员详情页的作品表使用。
 //
 // 它不是表结构：字段由 media_people JOIN media / libraries 现场拼出来，

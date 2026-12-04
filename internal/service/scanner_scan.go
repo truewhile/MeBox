@@ -228,6 +228,9 @@ func (s *ScannerService) finishLocalLibraryScan(ctx context.Context, lib *model.
 	// 限并发 2、单次最多 200 条；剩下的留给下一次扫描，避免一次扫全库把 TMDb 打爆。
 	if s.scraper != nil {
 		s.scraper.scheduleMediaPeopleBackfill(ctx)
+		// 老库补 NFO 演员：文件没变的行不会走 ingest 的 after 回调，这里按
+		// 「没有任何本地人员关系」再补一批（单次 100 条，补过的不再重复）。
+		s.scraper.scheduleLocalPeopleBackfill(ctx)
 	}
 
 	if scanHasImportChanges(res) && autoScrape && s.scraper != nil && s.scraper.AnyEnabled() && s.autoScrapeEnabled(ctx) {

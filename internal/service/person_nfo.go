@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -93,8 +94,127 @@ func (s *PersonSyncService) SyncLocalPeople(ctx context.Context, mediaID string,
 	return res, nil
 }
 
-// localPersonByName 取（或建）一位 NFO 演员对应的人员行。
+// localPeopleBackfillRow 是补采需要的最小媒体字段。
 //
+// 只取这几列而不是整行 Media：补采要的是「NFO 在哪、按什么规则读」，
+// 海报简介这些大字段留在库里。
+type localPeopleBackfillRow struct {
+	ID            string
+	Path          string
+	LibraryID     string
+	LibraryRootID string
+	SeasonNum     int
+	EpisodeNum    int
+}
+
+// BackfillLocalPeople 给「老库」补本地人员：挑出没有任何 source='local' 关系的
+// 可用媒体，重新读一遍 NFO 把 <actor> 灌进 persons / media_people。
+//
+// 为什么需要它：扫描对「文件没变」的行整条跳过（localMediaScanState），而 NFO
+// 演员的入库挂在写库之后的 after 回调上，所以这条通道上线之前就扫完的库一条都
+// 补不到，人也不会自己冒出来。这里只负责补一次——补过的行因为已经有本地关系
+// 自然落选候选，同一部片不会被重复写。
+//
+// limit<=0 用默认 100；单次跑完这批就停，不循环到候选清空，避免一次扫描把整库
+// 的 NFO 全读一遍。并发固定 2，失败逐条 warn 不中断整批。返回本次真正补到人的
+// 媒体条数。
+func (s *ScraperService) BackfillLocalPeople(ctx context.Context, limit int) (int, error) {
+	if s == nil || s.persons == nil || s.repo == nil || s.repo.Person == nil || s.repo.DB == nil {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = personLocalBackfillLimit
+	}
+	ids, err := s.repo.Person.ListMediaIDsWithoutLocalPeople(ctx, limit)
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	rows := make([]localPeopleBackfillRow, 0, len(ids))
+	if err := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
+		Select("id, path, library_id, library_root_id, season_num, episode_num").
+		Where("id IN ?", ids).
+		Find(&rows).Error; err != nil {
+		return 0, fmt.Errorf("load media for local people backfill: %w", err)
+	}
+
+	sem := make(chan struct{}, personLocalBackfillConcurrency)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	filled := 0
+	for _, row := range rows {
+		row := row
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			ok, err := s.backfillLocalPeopleForMedia(ctx, row)
+			if err != nil {
+				s.log.Warn("补采 NFO 演员失败",
+					zap.String("media_id", row.ID),
+					zap.String("path", row.Path),
+					zap.Error(err))
+				return
+			}
+			if !ok {
+				return
+			}
+			mu.Lock()
+			filled++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return filled, nil
+}
+
+// backfillLocalPeopleForMedia 读一条媒体的 NFO 并入库，报告是否真的补到了人。
+//
+// 路径与 seriesLike 的判定必须和扫描器一致（readLocalScanMetadata）：库根优先
+// 用 media 自己挂的 library_root，没有就退回 library.Path；剧场版强制按电影读，
+// 否则带「(2020)」这类片名的 movie 会被当成剧集去找 tvshow.nfo，永远读不到。
+func (s *ScraperService) backfillLocalPeopleForMedia(ctx context.Context, row localPeopleBackfillRow) (bool, error) {
+	lib, err := s.repo.Library.FindByID(ctx, row.LibraryID)
+	if err != nil {
+		return false, fmt.Errorf("find library %s: %w", row.LibraryID, err)
+	}
+	if lib == nil {
+		return false, nil
+	}
+	rootPath := strings.TrimSpace(lib.Path)
+	if row.LibraryRootID != "" {
+		root, err := s.repo.Library.FindRootByID(ctx, row.LibraryID, row.LibraryRootID)
+		if err != nil {
+			return false, fmt.Errorf("find library root %s: %w", row.LibraryRootID, err)
+		}
+		if root != nil && strings.TrimSpace(root.Path) != "" {
+			rootPath = root.Path
+		}
+	}
+	seriesLike := librarySupportsSeasons(lib) || row.SeasonNum > 0 || row.EpisodeNum > 0
+	if mediaLooksLikeTheatricalFeature(&model.Media{Path: row.Path}) {
+		seriesLike = false
+	}
+	meta, err := ReadLocalMetadata(row.Path, rootPath, seriesLike)
+	if err != nil {
+		return false, fmt.Errorf("read local metadata %s: %w", row.Path, err)
+	}
+	// 没有 NFO（或 NFO 里没有 <actor>）属于正常情况：这条片子就不该有本地人员，
+	// 静默跳过，下次扫描它还是候选，最多多读一次文件。
+	if meta == nil || len(meta.Actors) == 0 {
+		return false, nil
+	}
+	res, err := s.persons.SyncLocalPeople(ctx, row.ID, meta.Actors)
+	if err != nil {
+		return false, err
+	}
+	return res.Cast > 0, nil
+}
+
+// localPersonByName 取（或建）一位 NFO 演员对应的人员行。//
 // 先按姓名精确匹配：TMDb 已经采过的演员（有 tmdb_person_id）必须复用，否则库里
 // 会出现「TMDb 一行 + NFO 一行」两个姜武；同名但没有 TMDb id 的本地行同样复用，
 // 这等价于「本地行先建、TMDb 之后收养」的另一半流程。只有完全没命中才新建。
