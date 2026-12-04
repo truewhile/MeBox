@@ -25,6 +25,7 @@ func registerAdminRoutes(api *gin.RouterGroup, cfg *config.Config, svc *service.
 	registerAdminCloudDownloadRoutes(admin, svc)
 	registerAdminScraperRoutes(admin, svc)
 	registerAdminDatabaseRoutes(admin, svc)
+	registerAdminNetxRoutes(admin, svc)
 
 	// FFmpeg/FFprobe 工具：状态查询 + 一键下载安装（自动匹配当前平台）。
 	admin.GET("/tools/ffmpeg/status", ffToolsStatusHandler(svc))
@@ -178,4 +179,13 @@ func registerAdminDatabaseRoutes(admin *gin.RouterGroup, svc *service.Container)
 	admin.POST("/database/test", testDatabaseHandler(svc))
 	admin.POST("/database/migrate", migrateDatabaseHandler(svc))
 	admin.POST("/database/save-config", saveDatabaseConfigHandler(svc))
+}
+
+// registerAdminNetxRoutes 挂 TMDb 直连 IP 的管理接口。写操作会立刻作用于
+// 共享候选池（netx.DefaultPool），无需重启。
+func registerAdminNetxRoutes(admin *gin.RouterGroup, svc *service.Container) {
+	admin.GET("/netx/tmdb/status", netxTMDbStatusHandler(svc))
+	admin.POST("/netx/tmdb/refresh", netxTMDbRefreshHandler(svc))
+	admin.PUT("/netx/tmdb/ips", netxTMDbApplyHandler(svc))
+	admin.DELETE("/netx/tmdb/ips", netxTMDbClearHandler(svc))
 }
