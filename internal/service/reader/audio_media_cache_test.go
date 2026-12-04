@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/truewhile/MeBox/internal/config"
 )
@@ -485,32 +486,88 @@ func TestAudioMediaCacheKeyKeepsNonBilibiliFQuery(t *testing.T) {
 	}
 }
 
-// TestIsBilibiliRangeBlocked 只有 B 站 CDN 上的拒绝状态才归为「需要分块」。
-func TestIsBilibiliRangeBlocked(t *testing.T) {
+// TestBoundedRangeSeedAndLearning 种子 host 直接需要分块；普通 host 学习后才需要。
+func TestBoundedRangeSeedAndLearning(t *testing.T) {
+	ClearBoundedRangeHostLearning()
+	t.Cleanup(ClearBoundedRangeHostLearning)
+
 	const bili = "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/17/1/1-1-30280.m4s"
 	const biliAkamai = "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/00/17/1/1-1-30280.m4s"
 	const other = "https://cdn.example.com/a.m4a"
-	// Akamai 是公共 CDN，非 upos 前缀的地址不属于 B 站。
 	const otherAkamai = "https://download.example-media.com.edgesuite.akamaized.net/a.m4a"
+
 	for _, code := range []int{401, 403, 410, 567} {
+		if !BoundedRangeBlockStatus(code) {
+			t.Errorf("%d 应属于有界拦截状态", code)
+		}
 		if !IsBilibiliRangeBlocked(bili, code) {
-			t.Errorf("B 站 %d 应判定为需要分块", code)
+			t.Errorf("种子 host + %d 的兼容判定应为真", code)
 		}
 		if IsBilibiliRangeBlocked(other, code) {
-			t.Errorf("非 B 站地址 %d 不应判定为需要分块", code)
-		}
-		if IsBilibiliRangeBlocked(otherAkamai, code) {
-			t.Errorf("非 B 站的 Akamai 地址 %d 不应判定为需要分块", code)
+			t.Errorf("未学习的普通 host %d 兼容判定应为假", code)
 		}
 	}
-	if IsBilibiliRangeBlocked(bili, 404) {
-		t.Error("404 与分块无关")
+	if BoundedRangeBlockStatus(404) {
+		t.Error("404 与有界拦截无关")
 	}
-	if !IsBilibiliMediaURL(bili) || !IsBilibiliMediaURL(biliAkamai) {
-		t.Error("B 站镜像应被识别")
+	if !HostNeedsBoundedRange(bili) || !HostNeedsBoundedRange(biliAkamai) {
+		t.Error("B 站种子应直接需要分块")
+	}
+	if HostNeedsBoundedRange(other) || HostNeedsBoundedRange(otherAkamai) {
+		t.Error("未学习的普通 host 不应需要分块")
 	}
 	if IsBilibiliMediaURL(other) || IsBilibiliMediaURL(otherAkamai) || IsBilibiliMediaURL("https://example.com/x.akamaized.net") {
-		t.Error("非 B 站地址不应被识别为 B 站")
+		t.Error("非种子地址不应被识别为 B 站种子")
+	}
+
+	RememberBoundedRangeHost(other)
+	if !HostNeedsBoundedRange(other) {
+		t.Fatal("学习后普通 host 应需要分块")
+	}
+	ForgetBoundedRangeHost(other)
+	if HostNeedsBoundedRange(other) {
+		t.Fatal("忘记后不应再需要分块")
+	}
+}
+
+// TestBoundedRangeBlockStatusOnly 状态码集合不依赖 host。
+func TestBoundedRangeBlockStatusOnly(t *testing.T) {
+	if !BoundedRangeBlockStatus(567) || !BoundedRangeBlockStatus(403) {
+		t.Fatal("567/403 应命中")
+	}
+	if BoundedRangeBlockStatus(200) || BoundedRangeBlockStatus(206) {
+		t.Fatal("2xx 不应命中")
+	}
+}
+
+// TestDownloadRemoteAudioBlocksShortObject 对象比首块还短时，必须以 Content-Range
+// 总长收缩 want，不能按请求的 chunk 长度判「分块不完整」。
+func TestDownloadRemoteAudioBlocksShortObject(t *testing.T) {
+	svc := newAudioDownloadTestService(t)
+	const mediaURL = "https://cdn.example.com/short.m4a"
+	payload := bytes.Repeat([]byte("Z"), 800)
+	fetcher := func(start, end int64) (*http.Response, error) {
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Header: http.Header{
+				"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload))},
+			},
+			Body: io.NopCloser(bytes.NewReader(payload[start : end+1])),
+		}, nil
+	}
+	path, err := svc.DownloadRemoteAudioBlocks(t.Context(), "book-short", mediaURL, -1, 1024, fetcher)
+	if err != nil {
+		t.Fatalf("短对象分块失败: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("内容不一致: %d vs %d", len(got), len(payload))
 	}
 }
 
@@ -602,6 +659,82 @@ func TestDownloadRemoteAudioBlocksResumesFromPartial(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal("续传后内容不一致")
+	}
+}
+
+// TestDownloadRemoteAudioBlocksStreamingStartsEarly 首块写进 sink 时后面的块
+// 还没开始拉——否则冷启动又退化成「整章下完再出声」。
+func TestDownloadRemoteAudioBlocksStreamingStartsEarly(t *testing.T) {
+	svc := newAudioDownloadTestService(t)
+	const mediaURL = "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/17/4/4-1-30280.m4s"
+	payload := bytes.Repeat([]byte("S"), 3000)
+	releaseRest := make(chan struct{})
+	fetcher := func(start, end int64) (*http.Response, error) {
+		if start >= 1024 {
+			<-releaseRest
+		}
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Header: http.Header{
+				"Content-Type":  {"audio/mp4"},
+				"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload))},
+			},
+			Body: io.NopCloser(bytes.NewReader(payload[start : end+1])),
+		}, nil
+	}
+
+	var buf bytes.Buffer
+	started := make(chan int64, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := svc.DownloadRemoteAudioBlocksStreaming(
+			t.Context(), "book-s", mediaURL, -1, 1024, fetcher,
+			func(total int64, contentType string) {
+				if contentType != "audio/mp4" {
+					errCh <- fmt.Errorf("contentType=%q", contentType)
+					return
+				}
+				started <- total
+			},
+			&buf,
+		)
+		errCh <- err
+	}()
+
+	select {
+	case total := <-started:
+		if total != int64(len(payload)) {
+			t.Fatalf("onStart total=%d，期望 %d", total, len(payload))
+		}
+	case err := <-errCh:
+		t.Fatalf("首块直通前就结束: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待首块直通超时")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for buf.Len() < 1024 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if buf.Len() < 1024 {
+		t.Fatalf("首块应已写入 sink，实际 %d 字节", buf.Len())
+	}
+	select {
+	case err := <-errCh:
+		t.Fatalf("放行后续块前下载不应结束: %v", err)
+	default:
+	}
+	close(releaseRest)
+	if err := <-errCh; err != nil {
+		t.Fatalf("直通下载失败: %v", err)
+	}
+	if !bytes.Equal(buf.Bytes(), payload) {
+		t.Fatalf("sink 内容不一致: %d vs %d", buf.Len(), len(payload))
+	}
+	if !svc.HasCachedRemoteAudio("book-s", mediaURL) {
+		t.Fatal("直通完成后应留下完整缓存")
 	}
 }
 

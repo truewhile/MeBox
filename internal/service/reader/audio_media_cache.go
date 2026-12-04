@@ -256,36 +256,32 @@ func (s *ReaderService) OpenCachedRemoteAudio(bookID, mediaURL string) (*os.File
 // errAudioObjectTooLarge 上游对象超过单章缓存上限（不是可重试的错误）。
 var errAudioObjectTooLarge = errors.New("音源超过缓存上限")
 
-// bilibiliRangeChunk B 站 CDN 分块拉取的单块大小。
+// audioBoundedRangeChunk 有界 Range 分块拉取的单块大小。
 //
-// B 站 2026 年起给音视频 CDN 加了 WAF 规则：只有「带明确结束偏移」的分段
-// 请求才放行（实测 bytes=0-1023 → 206，bytes=100- → 403，不带 Range → 567
-// 的 EdgeOne 拦截页）。整段下载和 bytes=N- 续传这两种形态都被挡，
-// 所以对 B 站音轨只能按固定块大小一块一块地取。
+// 部分 CDN（B 站 EdgeOne/Akamai 等）只放行「带明确结束偏移」的分段请求
+// （实测 bytes=0-1023 → 206，bytes=100- → 403，不带 Range → 567）。
+// 整段 GET 与 bytes=N- 续传都会被挡，只能按固定块大小一块块取。
 //
-// 1 MiB 是实测稳的取值：0-65535 / 0-16777215 都是 206，而块越大越容易
-// 撞上传输中途被 reset。块,数多了往返次数增加，取 1 MiB 在两者之间。
-const bilibiliRangeChunk = 1 << 20
+// 1 MiB 是实测稳的取值：块越大越容易中途 reset，块越小往返越多。
+const audioBoundedRangeChunk = 1 << 20
 
-// isBilibiliMediaHostExported 供 handler 判断地址是否落在 B 站 CDN 上。
-func IsBilibiliMediaURL(rawURL string) bool {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" {
-		return false
-	}
-	return isBilibiliMediaHost(strings.ToLower(u.Host))
-}
+// BoundedRangeProbeBytes 自动探测「是否只认有界 Range」时用的小块长度。
+const BoundedRangeProbeBytes = 1024
 
-// IsBilibiliRangeBlocked 判断这次失败是否属于「B 站 WAF 只放行分块 Range」。
+// boundedRangeHostTTL 学习到的「需有界分块」host 的记忆时长。
+const boundedRangeHostTTL = 24 * time.Hour
+
+var (
+	boundedRangeHostsMu sync.Mutex
+	boundedRangeHosts   = map[string]time.Time{}
+)
+
+// BoundedRangeBlockStatus 上游状态是否像「拒绝整段/开放 Range」。
 //
-// 567 是 EdgeOne 的自定义拦截状态码，403 是同一规则在 Akamai 节点上的表现，
-// 401 出现在少数镜像上。都落在 MediaNeedsRefresh 的集合里，与「签名票过期」
-// 无法从状态码上区分，所以判定要连同地址一起看。
-func IsBilibiliRangeBlocked(rawURL string, status int) bool {
-	if !IsBilibiliMediaURL(rawURL) {
-		return false
-	}
-	switch status {
+// 567 是 EdgeOne 自定义拦截；403/401/410 在部分节点上是同一规则的表现，
+// 也可能是废票/防盗链——调用方必须先走换票，再用有界探测确认后才能学习。
+func BoundedRangeBlockStatus(code int) bool {
+	switch code {
 	case 401, 403, 410, 567:
 		return true
 	default:
@@ -293,8 +289,109 @@ func IsBilibiliRangeBlocked(rawURL string, status int) bool {
 	}
 }
 
-// BilibiliRangeChunk B 站分块下载的默认块大小（供 handler 复用）。
-const BilibiliRangeChunk = bilibiliRangeChunk
+// mediaHostOf 取出媒体 URL 的小写 host；解析失败返回空串。
+func mediaHostOf(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
+// RememberBoundedRangeHost 记下该 host 需要有界分块（进程内，带 TTL）。
+func RememberBoundedRangeHost(rawURL string) {
+	host := mediaHostOf(rawURL)
+	if host == "" {
+		return
+	}
+	boundedRangeHostsMu.Lock()
+	boundedRangeHosts[host] = time.Now().Add(boundedRangeHostTTL)
+	boundedRangeHostsMu.Unlock()
+}
+
+// ForgetBoundedRangeHost 测试用：清掉单个 host 的学习记录。
+func ForgetBoundedRangeHost(rawURL string) {
+	host := mediaHostOf(rawURL)
+	if host == "" {
+		return
+	}
+	boundedRangeHostsMu.Lock()
+	delete(boundedRangeHosts, host)
+	boundedRangeHostsMu.Unlock()
+}
+
+// ClearBoundedRangeHostLearning 测试用：清空全部学习记录。
+func ClearBoundedRangeHostLearning() {
+	boundedRangeHostsMu.Lock()
+	boundedRangeHosts = map[string]time.Time{}
+	boundedRangeHostsMu.Unlock()
+}
+
+// HostNeedsBoundedRange 该地址是否应直接走有界分块路径。
+//
+// 命中条件：内置种子 CDN 族（历史 B 站镜像），或探测学习表未过期。
+func HostNeedsBoundedRange(rawURL string) bool {
+	host := mediaHostOf(rawURL)
+	if host == "" {
+		return false
+	}
+	if isBoundedRangeSeedHost(host) {
+		return true
+	}
+	boundedRangeHostsMu.Lock()
+	defer boundedRangeHostsMu.Unlock()
+	exp, ok := boundedRangeHosts[host]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(boundedRangeHosts, host)
+		return false
+	}
+	return true
+}
+
+// isBoundedRangeSeedHost 内置「已知需要有界分块」的 CDN 种子。
+//
+// 目前只有 B 站音视频镜像族；新源靠自动探测学习，不必再改这里。
+// akamaized.net 是公共 CDN，不能整体当作种子：只收 upos- 前缀的 B 站镜像。
+func isBoundedRangeSeedHost(host string) bool {
+	return isBilibiliMediaHost(host)
+}
+
+// IsBilibiliMediaURL 地址是否落在 B 站 CDN 种子上（缓存键归一 / 兼容旧调用）。
+func IsBilibiliMediaURL(rawURL string) bool {
+	host := mediaHostOf(rawURL)
+	if host == "" {
+		return false
+	}
+	return isBilibiliMediaHost(host)
+}
+
+// IsBilibiliRangeBlocked 兼容旧名：种子 host + 拦截状态。
+//
+// 新逻辑请用 BoundedRangeBlockStatus + HostNeedsBoundedRange / 探测学习。
+func IsBilibiliRangeBlocked(rawURL string, status int) bool {
+	return IsBilibiliMediaURL(rawURL) && BoundedRangeBlockStatus(status)
+}
+
+// ErrBoundedRangeRequired 上游拒绝了整段/开放 Range，调用方应改走有界分块。
+type ErrBoundedRangeRequired struct {
+	Status int
+}
+
+func (e *ErrBoundedRangeRequired) Error() string {
+	if e == nil {
+		return "上游要求有界 Range"
+	}
+	return fmt.Sprintf("上游要求有界 Range（HTTP %d）", e.Status)
+}
+
+// AudioBoundedRangeChunk 有界分块默认块大小（供 handler 复用）。
+const AudioBoundedRangeChunk = audioBoundedRangeChunk
+
+// BilibiliRangeChunk 兼容旧名。
+const BilibiliRangeChunk = audioBoundedRangeChunk
 
 // NoRetryError 标记「换着花样再试也不会有进展」的失败（例如上游正成批拒绝
 // 签名票、书源根本给不出新票）。带断点续传的下载器收到它会立刻停止，并把
@@ -312,8 +409,8 @@ func (e *NoRetryError) Unwrap() error { return e.Err }
 // 调用方负责在内部完成换票；这里只看状态码和字节。
 type AudioRangeFetcher func(rangeHeader string) (resp *http.Response, head []byte, err error)
 
-// AudioBlockFetcher 按「明确起止偏移」取一段上游音轨，用于 B 站这类只认
-// 有界 Range 的 CDN。返回的 resp 必须是 206（或整段的 200，调用方自行判断）。
+// AudioBlockFetcher 按「明确起止偏移」取一段上游音轨，用于只认有界 Range 的 CDN。
+// 返回的 resp 必须是 206（或整段的 200，调用方自行判断）。
 type AudioBlockFetcher func(start, end int64) (*http.Response, error)
 
 // AudioStreamStart 首播直通开始的回调：调用方在这里写响应头与状态码。
@@ -389,6 +486,35 @@ func (s *ReaderService) DownloadRemoteAudioBlocks(
 	chunk int64,
 	fetch AudioBlockFetcher,
 ) (string, error) {
+	return s.downloadRemoteAudioBlocks(ctx, bookID, mediaURL, total, chunk, fetch, nil, nil)
+}
+
+// DownloadRemoteAudioBlocksStreaming B 站分块首播直通：第一块到达就外发，
+// 同时继续按有界 Range 把整章落盘。冷启动不必等 20–30MB 全部下完才出声。
+func (s *ReaderService) DownloadRemoteAudioBlocksStreaming(
+	ctx context.Context,
+	bookID, mediaURL string,
+	total int64,
+	chunk int64,
+	fetch AudioBlockFetcher,
+	onStart AudioStreamStart,
+	sink io.Writer,
+) (string, error) {
+	if sink == nil {
+		return "", errors.New("直通下载未提供输出目标")
+	}
+	return s.downloadRemoteAudioBlocks(ctx, bookID, mediaURL, total, chunk, fetch, onStart, sink)
+}
+
+func (s *ReaderService) downloadRemoteAudioBlocks(
+	ctx context.Context,
+	bookID, mediaURL string,
+	total int64,
+	chunk int64,
+	fetch AudioBlockFetcher,
+	onStart AudioStreamStart,
+	sink io.Writer,
+) (string, error) {
 	path := s.RemoteAudioCachePath(bookID, mediaURL)
 	if path == "" {
 		return "", errors.New("音频缓存目录未配置")
@@ -397,7 +523,7 @@ func (s *ReaderService) DownloadRemoteAudioBlocks(
 		return "", errors.New("音频下载器未配置")
 	}
 	if chunk <= 0 {
-		chunk = bilibiliRangeChunk
+		chunk = audioBoundedRangeChunk
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return "", fmt.Errorf("创建音频缓存目录失败: %w", err)
@@ -426,10 +552,14 @@ func (s *ReaderService) DownloadRemoteAudioBlocks(
 	}
 
 	// 起点直接从分片末尾继续：块边界天然是对齐的（每次成功都写满整块），
-	// 中途失败时 truncate 也回退到块边界。B 站只要求「有明确结束偏移」，
-	// 起点不必是 0。
+	// 中途失败时 truncate 也回退到块边界。有界 Range CDN 只要求「有明确结束
+	// 偏移」，起点不必是 0。
 	buf := make([]byte, 32<<10)
+	started := false
 	for start := offset; ; {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if total > 0 && start >= total {
 			break
 		}
@@ -456,6 +586,7 @@ func (s *ReaderService) DownloadRemoteAudioBlocks(
 			drainAndClose(resp.Body)
 			return "", fmt.Errorf("音源返回 %d", status)
 		}
+		contentType := resp.Header.Get("Content-Type")
 		// 200 说明上游忽略了 Range、回的是整段：落到 start 之前的部分要丢掉。
 		if status == http.StatusOK {
 			if total <= 0 && resp.ContentLength > 0 {
@@ -477,12 +608,38 @@ func (s *ReaderService) DownloadRemoteAudioBlocks(
 				_ = file.Truncate(0)
 				return "", fmt.Errorf("音源分块区间不可用（%q）", resp.Header.Get("Content-Range"))
 			}
+			// 首块请求按 chunk 估的 end 可能超过真实总长：以 Content-Range 为准收缩。
+			if total > 0 && end >= total {
+				end = total - 1
+			}
 		}
 		want := end - start + 1
-		written, writeErr := io.CopyBuffer(file, io.LimitReader(resp.Body, want), buf)
+		if want <= 0 {
+			drainAndClose(resp.Body)
+			break
+		}
+		dest := io.Writer(file)
+		if sink != nil {
+			if !started {
+				if onStart != nil {
+					onStart(total, contentType)
+				}
+				started = true
+			}
+			dest = io.MultiWriter(file, sink)
+		}
+		written, writeErr := io.CopyBuffer(dest, io.LimitReader(resp.Body, want), buf)
 		drainAndClose(resp.Body)
 		if writeErr != nil {
 			_ = file.Truncate(start)
+			var sinkErr *audioSinkError
+			if errors.As(writeErr, &sinkErr) {
+				return "", writeErr
+			}
+			// MultiWriter 里客户端断开通常是普通 error，按直通中止处理。
+			if sink != nil && started {
+				return "", &audioSinkError{err: writeErr}
+			}
 			return "", fmt.Errorf("写入音频缓存失败: %w", writeErr)
 		}
 		if written != want {
@@ -646,6 +803,13 @@ func (s *ReaderService) downloadRemoteAudio(
 			continue
 		default:
 			drainAndClose(resp.Body)
+			if BoundedRangeBlockStatus(resp.StatusCode) {
+				_ = file.Close()
+				if offset == 0 {
+					_ = os.Remove(partPath)
+				}
+				return "", &ErrBoundedRangeRequired{Status: resp.StatusCode}
+			}
 			lastErr = fmt.Errorf("音源返回 %d", resp.StatusCode)
 			continue
 		}

@@ -1150,11 +1150,9 @@ func handleCachedReaderAudio(
 		c.String(http.StatusBadGateway, "音频缓存不可用")
 		return
 	}
-	// B 站 CDN 只放行有界 Range：整段 GET 回 567（EdgeOne 拦截页）、bytes=N-
-	// 回 403。所以这条链路必须走分块下载，先把整章落到本地缓存再按 Range 下发，
-	// 不能用下面那套「边下边发 / 开放区间」的路径。
-	if readerAudioNeedsBlockMode(rawURL) {
-		handleBilibiliReaderAudio(c, svc, book, bookID, rawURL, headers, cacheKey)
+	// 已知（种子或已学习）只认有界 Range 的 CDN：直接分块，跳过会失败的整段路径。
+	if reader.HostNeedsBoundedRange(rawURL) {
+		handleBlockRangeReaderAudio(c, svc, book, bookID, rawURL, headers, cacheKey)
 		return
 	}
 	rangeHeader := strings.TrimSpace(c.GetHeader("Range"))
@@ -1168,11 +1166,18 @@ func handleCachedReaderAudio(
 			return
 		}
 	}
-	if rangeHeader != "" && serveReaderAudioRange(c, svc, book, bookID, rawURL, headers, rangeHeader, locked) {
-		return
+	if rangeHeader != "" {
+		served, blockStatus := serveReaderAudioRange(c, svc, book, bookID, rawURL, headers, rangeHeader, locked)
+		if served {
+			return
+		}
+		// 开放 Range 被 WAF 挡回时改走有界分块（调用方尚未写响应）。
+		if escalateToBlockRangeAudio(c, svc, book, bookID, rawURL, headers, cacheKey, locked, blockStatus, nil) {
+			return
+		}
 	}
 	if !locked {
-		proxyReaderAudio(c, svc, book, bookID, rawURL, headers, rangeHeader)
+		proxyReaderAudio(c, svc, book, bookID, rawURL, headers, rangeHeader, cacheKey)
 		return
 	}
 	// 播放器拖进度时会带 Range。已缓存的文件才谈得上 Range；未缓存时直通
@@ -1181,12 +1186,24 @@ func handleCachedReaderAudio(
 		rangeHeader == "" &&
 		!svc.Reader.HasPartialRemoteAudio(bookID, rawURL)
 	if canStream {
-		streamReaderAudioInto(c, svc, book, bookID, rawURL, headers)
+		started, err := streamReaderAudioInto(c, svc, book, bookID, rawURL, headers)
+		if err == nil {
+			return
+		}
+		if !started && escalateToBlockRangeAudio(c, svc, book, bookID, rawURL, headers, cacheKey, true, 0, err) {
+			return
+		}
+		if !started {
+			c.String(http.StatusBadGateway, "音频拉取失败: %s", err.Error())
+		}
 		return
 	}
 
 	cachePath, err := ensureCachedRemoteAudio(c.Request.Context(), svc, book, bookID, rawURL, headers)
 	if err != nil {
+		if escalateToBlockRangeAudio(c, svc, book, bookID, rawURL, headers, cacheKey, locked, 0, err) {
+			return
+		}
 		if svc.Log != nil {
 			svc.Log.Warn("reader 音频拉取失败", zap.String("book", bookID), zap.Error(err))
 		}
@@ -1207,21 +1224,12 @@ func handleCachedReaderAudio(
 	serveCachedReaderAudio(c, f, info, rawURL)
 }
 
-// handleBilibiliReaderAudio B 站音轨的专用路径：分块下载整章 → 本地按 Range 下发。
+// handleBlockRangeReaderAudio 有界 Range 分块路径：按块回源，再本地下发。
 //
-// 为什么不复用 handleCachedReaderAudio 的三条边下边发路径：
-//
-//	B 站 2026 年起的 WAF 规则只放行「带明确结束偏移」的 Range 请求。实测同一
-//	条直链：不带 Range → 567（EdgeOne 拦截页），bytes=100- → 403，
-//	bytes=0-1023 → 206。前两条正是那套路径发出的形态（整段 GET 与 bytes=N-），
-//	所以只能先把整章按 1MiB 块拉全，再像本地文件一样下发。
-//
-// 代价是首播要等整章下完（一章 20–30MB，跨境约几秒到十几秒）。缓存命中后
-// 拖动、续播、重试都读本地文件，同一本书听第二遍是零等待。
-//
-// 并发策略与通用路径一致：同一章同时只允许一个写入者，等不到写锁的请求
-// 直接 503 让播放器稍后重试，避免两个请求同时写坏分片。
-func handleBilibiliReaderAudio(
+// 适用 CDN 只放行「带明确结束偏移」的 Range（不带 Range → 567，bytes=N- → 403，
+// bytes=0-1023 → 206）。冷启动整段 GET 首块即外发；带 Range / 已有 .part 先拉齐
+// 再 ServeContent。种子 host 与探测学习表命中时走这里。
+func handleBlockRangeReaderAudio(
 	c *gin.Context,
 	svc *service.Container,
 	book *model.ReaderBook,
@@ -1236,22 +1244,41 @@ func handleBilibiliReaderAudio(
 		return
 	}
 	defer unlock()
-	// 排队期间前一个请求可能已经把整章下完：直接下发本地文件。
+	serveBlockRangeReaderAudioLocked(c, svc, book, bookID, rawURL, headers)
+}
+
+// serveBlockRangeReaderAudioLocked 调用方已持有该音轨写锁。
+func serveBlockRangeReaderAudioLocked(
+	c *gin.Context,
+	svc *service.Container,
+	book *model.ReaderBook,
+	bookID, rawURL string,
+	headers map[string]string,
+) {
 	if f, info, ok := svc.Reader.OpenCachedRemoteAudio(bookID, rawURL); ok {
 		defer f.Close()
 		serveCachedReaderAudio(c, f, info, rawURL)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), readerBilibiliAudioTimeout)
+	rangeHeader := strings.TrimSpace(c.GetHeader("Range"))
+	canStream := c.Request.Method == http.MethodGet &&
+		rangeHeader == "" &&
+		!svc.Reader.HasPartialRemoteAudio(bookID, rawURL)
+	if canStream {
+		streamBlockRangeReaderAudio(c, svc, book, bookID, rawURL, headers)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), readerBlockRangeAudioTimeout)
 	defer cancel()
 	cachePath, err := svc.Reader.DownloadRemoteAudioBlocks(
-		ctx, bookID, rawURL, -1, reader.BilibiliRangeChunk,
+		ctx, bookID, rawURL, -1, reader.AudioBoundedRangeChunk,
 		readerMediaBlockFetcher(ctx, svc, book, bookID, rawURL, headers),
 	)
 	if err != nil {
 		if svc.Log != nil {
-			svc.Log.Warn("reader B站音频分块下载失败", zap.String("book", bookID), zap.Error(err))
+			svc.Log.Warn("reader 有界分块下载失败", zap.String("book", bookID), zap.Error(err))
 		}
 		c.String(http.StatusBadGateway, "音频拉取失败: %s", err.Error())
 		return
@@ -1270,15 +1297,62 @@ func handleBilibiliReaderAudio(
 	serveCachedReaderAudio(c, f, fi, rawURL)
 }
 
-// readerBilibiliAudioTimeout 单章分块下载的时限。一章 20–30MB 跨境约 5–15 秒，
-// 给到 3 分钟足够覆盖慢链路，又不至于让播放器无限转圈。
-const readerBilibiliAudioTimeout = 3 * time.Minute
+// streamBlockRangeReaderAudio 有界分块冷启动直通：首块即外发。
+func streamBlockRangeReaderAudio(
+	c *gin.Context,
+	svc *service.Container,
+	book *model.ReaderBook,
+	bookID, rawURL string,
+	headers map[string]string,
+) {
+	writer := c.Writer
+	started := false
+	ctx, cancel := context.WithTimeout(c.Request.Context(), readerBlockRangeAudioTimeout)
+	defer cancel()
+	_, err := svc.Reader.DownloadRemoteAudioBlocksStreaming(
+		ctx, bookID, rawURL, -1, reader.AudioBoundedRangeChunk,
+		readerMediaBlockFetcher(ctx, svc, book, bookID, rawURL, headers),
+		func(total int64, upstreamType string) {
+			contentType := readerAudioContentType(rawURL)
+			if ct := strings.TrimSpace(upstreamType); ct != "" {
+				contentType = ct
+			}
+			writer.Header().Set("Content-Type", contentType)
+			writer.Header().Set("Accept-Ranges", "bytes")
+			writer.Header().Set("Cache-Control", "private, max-age=604800")
+			if total > 0 {
+				writer.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+			}
+			writer.WriteHeader(http.StatusOK)
+			started = true
+			writer.Flush()
+		},
+		writer,
+	)
+	if err == nil {
+		return
+	}
+	if svc.Log != nil {
+		svc.Log.Warn("reader 有界分块直通失败", zap.String("book", bookID), zap.Error(err))
+	}
+	if !started {
+		c.String(http.StatusBadGateway, "音频拉取失败: %s", err.Error())
+		return
+	}
+	panic(http.ErrAbortHandler)
+}
+
+// readerBlockRangeAudioTimeout 单章有界分块下载时限。
+const readerBlockRangeAudioTimeout = 3 * time.Minute
+
+// readerBilibiliAudioTimeout 兼容旧名。
+const readerBilibiliAudioTimeout = readerBlockRangeAudioTimeout
 
 // serveReaderAudioRange 区间直通：把客户端请求的那一段从上游边下边发。
 //
 // persist 表示调用方已拿到写锁，可以顺手把字节补进分片（落盘后下次拖动/重播
-// 直接读本地）。返回 false 表示这次没法按区间处理（多区间、后缀区间、上游不认
-// Range 且总长未知等），调用方应退回整段路径。
+// 直接读本地）。served=false 表示这次没法按区间处理；blockStatus>0 表示上游
+// 回了疑似「只认有界 Range」的状态，调用方可据此探测并切分块。
 func serveReaderAudioRange(
 	c *gin.Context,
 	svc *service.Container,
@@ -1287,10 +1361,10 @@ func serveReaderAudioRange(
 	headers map[string]string,
 	rangeHeader string,
 	persist bool,
-) bool {
+) (served bool, blockStatus int) {
 	start, end, ok := parseReaderAudioRange(rangeHeader)
 	if !ok {
-		return false
+		return false, 0
 	}
 
 	// 分片里已经躺着 [0, partLen) 的字节：起点在分片内就先把这段发出去，再从
@@ -1320,7 +1394,7 @@ func serveReaderAudioRange(
 		if svc.Log != nil && err != nil {
 			svc.Log.Warn("reader 音频区间直通失败", zap.String("book", bookID), zap.Error(err))
 		}
-		return false
+		return false, boundedRangeStatusFromCause(0, err)
 	}
 	resp := out.resp
 
@@ -1330,7 +1404,7 @@ func serveReaderAudioRange(
 		crStart, crTotal, crOK := reader.ParseContentRange(resp.Header.Get("Content-Range"))
 		if !crOK || crTotal <= 0 || crStart != upstreamStart {
 			drainReaderMediaBody(resp)
-			return false
+			return false, 0
 		}
 		total = crTotal
 	case http.StatusOK:
@@ -1338,31 +1412,35 @@ func serveReaderAudioRange(
 		// 对得上（前缀正好也是 [0, upstreamStart)），所以落盘可以照旧。
 		if resp.ContentLength <= 0 {
 			drainReaderMediaBody(resp)
-			return false
+			return false, 0
 		}
 		if upstreamStart > 0 {
 			if _, copyErr := io.CopyN(io.Discard, resp.Body, upstreamStart); copyErr != nil {
 				drainReaderMediaBody(resp)
-				return false
+				return false, 0
 			}
 		}
 		total = resp.ContentLength
 	case http.StatusRequestedRangeNotSatisfiable:
 		// 分片比对象还长（对象换过）：丢掉分片走整段路径重来。
 		drainReaderMediaBody(resp)
-		return false
+		return false, 0
 	default:
+		status := resp.StatusCode
 		drainReaderMediaBody(resp)
-		return false
+		if reader.BoundedRangeBlockStatus(status) {
+			return false, status
+		}
+		return false, 0
 	}
 	if total <= 0 || start >= total {
 		drainReaderMediaBody(resp)
 		if total > 0 {
 			c.Header("Content-Range", fmt.Sprintf("bytes */%d", total))
 			c.Status(http.StatusRequestedRangeNotSatisfiable)
-			return true
+			return true, 0
 		}
-		return false
+		return false, 0
 	}
 
 	serveEnd := end
@@ -1411,7 +1489,7 @@ func serveReaderAudioRange(
 	if written >= wantLen {
 		// 客户端要的区间完全落在本地分片里：这一轮不必再回源。
 		drainReaderMediaBody(resp)
-		return true
+		return true, 0
 	}
 
 	// 剩余字节边下边发；拿得到写锁时同时补进分片，落满后转成完整缓存。
@@ -1440,7 +1518,7 @@ func serveReaderAudioRange(
 		}
 	}
 	if copyErr == nil && written >= wantLen {
-		return true
+		return true, 0
 	}
 	if svc.Log != nil {
 		svc.Log.Warn("reader 音频区间中断",
@@ -1464,10 +1542,14 @@ func proxyReaderAudio(
 	bookID, rawURL string,
 	headers map[string]string,
 	rangeHeader string,
+	cacheKey string,
 ) {
 	out, err := fetchReaderMediaResilient(c.Request.Context(), svc, book, rawURL,
 		rangeHeader, headers, rangeHeader == "")
 	if err != nil || out == nil || out.resp == nil {
+		if escalateToBlockRangeAudio(c, svc, book, bookID, rawURL, headers, cacheKey, false, 0, err) {
+			return
+		}
 		if svc.Log != nil && err != nil {
 			svc.Log.Warn("reader 音频透传失败", zap.String("book", bookID), zap.Error(err))
 		}
@@ -1475,6 +1557,15 @@ func proxyReaderAudio(
 		return
 	}
 	resp := out.resp
+	if reader.BoundedRangeBlockStatus(resp.StatusCode) {
+		status := resp.StatusCode
+		drainReaderMediaBody(resp)
+		if escalateToBlockRangeAudio(c, svc, book, bookID, rawURL, headers, cacheKey, false, status, nil) {
+			return
+		}
+		c.String(http.StatusBadGateway, "音频拉取失败: 上游 HTTP %d", status)
+		return
+	}
 	defer func() { _ = resp.Body.Close() }()
 	contentType := readerAudioContentType(rawURL)
 	if upstreamType := strings.TrimSpace(resp.Header.Get("Content-Type")); strings.HasPrefix(strings.ToLower(upstreamType), "audio/") {
@@ -1544,20 +1635,17 @@ func parseReaderAudioRange(header string) (start, end int64, ok bool) {
 // streamReaderAudioInto 首播直通：一边落盘一边把字节写给客户端（调用方已持写锁）。
 //
 // 直接写 c.Writer 而不是先落盘再 ServeContent，是为了让第一个字节尽早到达。
-// 下载失败时客户端已经收到部分字节，只能中止响应（见下面的 panic），
-// 不能改成 502 —— 状态码早就发出去了。
+// 返回 started=false 且 err!=nil 时调用方尚未写响应，可改走有界分块；
+// started=true 后失败只能中止连接（状态码收不回来）。
 func streamReaderAudioInto(
 	c *gin.Context,
 	svc *service.Container,
 	book *model.ReaderBook,
 	bookID, rawURL string,
 	headers map[string]string,
-) {
+) (started bool, err error) {
 	writer := c.Writer
-	// started 表示响应头是否已发出。没发出时失败还能改成 502；已经发出就只能
-	// 中止连接——状态码收不回来了。
-	started := false
-	_, err := svc.Reader.DownloadRemoteAudioStreaming(
+	_, err = svc.Reader.DownloadRemoteAudioStreaming(
 		c.Request.Context(), bookID, rawURL, readerAudioCacheAttempts,
 		readerAudioFetchFunc(c.Request.Context(), svc, book, bookID, rawURL, headers),
 		func(total int64, upstreamType string) {
@@ -1580,15 +1668,13 @@ func streamReaderAudioInto(
 		writer,
 	)
 	if err == nil {
-		return
+		return true, nil
 	}
 	if svc.Log != nil {
 		svc.Log.Warn("reader 音频直通失败", zap.String("book", bookID), zap.Error(err))
 	}
 	if !started {
-		// 一个字节都还没发出去（首拉就失败）：保持与旧实现一致的错误语义。
-		c.String(http.StatusBadGateway, "音频拉取失败: %s", err.Error())
-		return
+		return false, err
 	}
 	// 响应头已经发出：只能中止连接，让客户端判定「传输不完整」并自己重试。
 	// 保留 .part 分片，下一次请求会走续传路径。
@@ -1672,7 +1758,7 @@ func downloadReaderAudioToCache(
 
 // readerMediaBlockFetcher 把带换票重试的媒体拉取适配成「按有界 Range 取一块」。
 //
-// B 站这类只认有界 Range 的 CDN 用它分块下载。注意这里不接受开放区间：
+// 只认有界 Range 的 CDN 用它分块下载。注意这里不接受开放区间：
 // bytes=N- 会被同一个 WAF 直接挡回 403，所以必须给出结束偏移。
 func readerMediaBlockFetcher(
 	ctx context.Context,
@@ -1697,12 +1783,91 @@ func readerMediaBlockFetcher(
 	}
 }
 
-// readerAudioNeedsBlockMode 判断这条音轨是否必须按块拉取（上游只认有界 Range）。
+// escalateToBlockRangeAudio 在尚未写客户端响应时，用有界小块探测确认后切分块路径。
 //
-// 只在 B 站 CDN 上启用：其它源（腾讯音乐、自建面板）都支持整段 GET 与
-// bytes=N- 续传，改成 1MiB 分块只会让往返次数变多。
+// status/err 来自普通路径失败；只有疑似拦截状态才会探测。探测到 206/200 后
+// 学习 host，并转入有界分块处理。
+func escalateToBlockRangeAudio(
+	c *gin.Context,
+	svc *service.Container,
+	book *model.ReaderBook,
+	bookID, rawURL string,
+	headers map[string]string,
+	cacheKey string,
+	locked bool,
+	status int,
+	cause error,
+) bool {
+	// 换票后仍被同一状态码拒绝：废票/防盗链，不是「整段被 WAF 挡、有界可用」。
+	// 再探测只会把同一张死票多打几遍。
+	var rejected *readerMediaRejectedError
+	if errors.As(cause, &rejected) && rejected != nil && rejected.refreshed {
+		return false
+	}
+	status = boundedRangeStatusFromCause(status, cause)
+	if !reader.BoundedRangeBlockStatus(status) {
+		return false
+	}
+	if !probeBoundedRangeOK(c.Request.Context(), svc, book, bookID, rawURL, headers) {
+		return false
+	}
+	reader.RememberBoundedRangeHost(rawURL)
+	if svc.Log != nil {
+		svc.Log.Info("reader 检测到有界 Range CDN，改走分块拉取",
+			zap.String("book", bookID),
+			zap.Int("status", status))
+	}
+	if locked {
+		serveBlockRangeReaderAudioLocked(c, svc, book, bookID, rawURL, headers)
+		return true
+	}
+	handleBlockRangeReaderAudio(c, svc, book, bookID, rawURL, headers, cacheKey)
+	return true
+}
+
+// probeBoundedRangeOK 请求 bytes=0-(N-1)，206/200 视为确认「有界 Range 可用」。
+func probeBoundedRangeOK(
+	ctx context.Context,
+	svc *service.Container,
+	book *model.ReaderBook,
+	bookID, rawURL string,
+	headers map[string]string,
+) bool {
+	end := int64(reader.BoundedRangeProbeBytes) - 1
+	if end < 0 {
+		end = 0
+	}
+	resp, err := readerMediaBlockFetcher(ctx, svc, book, bookID, rawURL, headers)(0, end)
+	if err != nil || resp == nil {
+		return false
+	}
+	status := resp.StatusCode
+	drainReaderMediaBody(resp)
+	return status == http.StatusPartialContent || status == http.StatusOK
+}
+
+// boundedRangeStatusFromCause 从显式状态码或错误里取出疑似拦截码。
+func boundedRangeStatusFromCause(status int, cause error) int {
+	if reader.BoundedRangeBlockStatus(status) {
+		return status
+	}
+	if cause == nil {
+		return 0
+	}
+	var required *reader.ErrBoundedRangeRequired
+	if errors.As(cause, &required) && required != nil {
+		return required.Status
+	}
+	var rejected *readerMediaRejectedError
+	if errors.As(cause, &rejected) && rejected != nil {
+		return rejected.status
+	}
+	return 0
+}
+
+// readerAudioNeedsBlockMode 兼容旧名。
 func readerAudioNeedsBlockMode(rawURL string) bool {
-	return reader.IsBilibiliMediaURL(rawURL)
+	return reader.HostNeedsBoundedRange(rawURL)
 }
 
 // isReaderMediaNoRetry 判断这次失败是否「换个花样重试也没用」。

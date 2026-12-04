@@ -123,6 +123,60 @@ func TestReaderMediaProxyStopsResendingRejectedTicket(t *testing.T) {
 	}
 }
 
+// TestReaderAudioLearnsBoundedRangeFrom567 整段被 567 拦截、有界探测 206 时，
+// 应学习 host 并改走分块直通，最终交付完整音频。
+func TestReaderAudioLearnsBoundedRangeFrom567(t *testing.T) {
+	reader.ClearBoundedRangeHostLearning()
+	t.Cleanup(reader.ClearBoundedRangeHostLearning)
+
+	payload := bytes.Repeat([]byte("B"), 2500)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rh := r.Header.Get("Range")
+		// 无 Range 或开放区间（bytes=N-）→ 567；有界（bytes=N-M）→ 206。
+		if rh == "" || strings.HasSuffix(rh, "-") {
+			w.WriteHeader(567)
+			return
+		}
+		var start, end int64
+		if _, err := fmt.Sscanf(rh, "bytes=%d-%d", &start, &end); err != nil {
+			w.WriteHeader(567)
+			return
+		}
+		if start < 0 || end < start {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		chunk := payload[start : end+1]
+		w.Header().Set("Content-Type", "audio/mp4")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(chunk)
+	}))
+	defer upstream.Close()
+
+	svc, _, book := prepareMediaTicketBookWithUpstream(t, upstream.URL)
+	mediaURL := upstream.URL + "/track.m4a"
+	if reader.HostNeedsBoundedRange(mediaURL) {
+		t.Fatal("测试用 host 不应命中种子")
+	}
+	router := mediaRouterForTest(svc)
+	signed := svc.Reader.ProxyURL(book.ID, mediaURL)
+
+	code, body := getReaderMedia(t, router, signed)
+	if code != http.StatusOK {
+		t.Fatalf("567 后探测应切分块成功，实际 %d body=%.120s", code, body)
+	}
+	if body != string(payload) {
+		t.Fatalf("交付字节 = %d，期望 %d", len(body), len(payload))
+	}
+	if !reader.HostNeedsBoundedRange(mediaURL) {
+		t.Fatal("探测成功后应学习该 host")
+	}
+}
+
 // TestReaderAudioCacheResumesTruncatedUpstream 上游中途 RST 后用 Range 续传：
 // 播放器最终拿到的仍是完整的一章，而不是从头重下。
 func TestReaderAudioCacheResumesTruncatedUpstream(t *testing.T) {
