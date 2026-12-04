@@ -27,6 +27,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/truewhile/MeBox/internal/config"
+	"github.com/truewhile/MeBox/internal/netx"
 )
 
 // TMDbProvider talks to https://api.themoviedb.org/3.
@@ -52,16 +53,23 @@ func NewTMDbProvider(cfg *config.Config, log *zap.Logger, apiConfig *APIConfigSe
 	if img == "" {
 		img = "https://image.tmdb.org/t/p"
 	}
+	// 默认 8s 超时：首页同时调 trending + popular，15s 太久会让用户感觉
+	// 卡死。如果 TMDb 真有问题，handler 层会快速降级返回空列表。
+	// 同时让 client 读取 HTTP(S)_PROXY 与 Windows 本机系统代理。
+	client := NewExternalHTTPClient(8 * time.Second)
+	// 本机 TMDb 域名被 DNS 污染，默认用 DoH 候选 + 自证后的 IP 直连（不改 URL/SNI）；
+	// 配置了 secrets.tmdb_api_proxy 时直接走反代，不启用钉选。
+	if shouldPinTMDb(cfg) {
+		client.Transport = withTMDBDirectDial(client.Transport, log)
+		log.Debug("tmdb: 已启用 IP 钉选直连，绕过 DNS 污染", zap.Strings("hosts", netx.TMDbHosts))
+	}
 	return &TMDbProvider{
 		cfg:       cfg,
 		log:       log,
 		apiConfig: apiConfig,
 		base:      base,
 		imgCDN:    img,
-		// 默认 8s 超时：首页同时调 trending + popular，15s 太久会让用户感觉
-		// 卡死。如果 TMDb 真有问题，handler 层会快速降级返回空列表。
-		// 同时让 client 读取 HTTP(S)_PROXY 与 Windows 本机系统代理。
-		client: NewExternalHTTPClient(8 * time.Second),
+		client:    client,
 	}
 }
 
