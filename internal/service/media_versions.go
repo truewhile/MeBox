@@ -14,6 +14,9 @@ import (
 type MediaItem struct {
 	model.Media
 	Versions []model.Media `json:"versions,omitempty"`
+	// People 是采集落库的演职员（cast / crew），列表接口不带、详情接口填。
+	// nil 时 JSON 里不出现该键，列表契约保持不变。
+	People []MediaPersonView `json:"people,omitempty"`
 }
 
 func normalizeGroupedMediaPage(page, pageSize int) (int, int) {

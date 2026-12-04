@@ -79,6 +79,9 @@ func (b *serviceContainerBuilder) initProviderServices() {
 	b.c.Crypto = NewCryptoService(b.cfg.Secrets.JWTSecret, b.log)
 	b.c.APIConfig = NewAPIConfigService(b.log, b.repos, b.c.Crypto)
 	b.c.TMDb = NewTMDbProvider(b.cfg, b.log, b.c.APIConfig)
+	b.c.Persons = NewPersonSyncService(b.cfg, b.log, b.repos).SetTMDbProvider(b.c.TMDb)
+	// 人员查询是纯读服务，与采集解耦：HTTP 接口与 Emby 兼容层都从它拿视图。
+	b.c.PersonQuery = NewPersonQueryService(b.cfg, b.log, b.repos)
 	b.c.Bangumi = NewBangumiProvider(b.cfg, b.log)
 	b.c.TheTVDB = NewTheTVDBProvider(b.cfg, b.log)
 	b.c.Douban = NewDoubanProvider(b.cfg, b.log)
@@ -125,6 +128,8 @@ func (b *serviceContainerBuilder) initContentServices() {
 	b.c.DLNA = NewDLNAService(b.log)
 	b.c.Storage = NewStorageService(b.log, b.repos)
 	b.c.Emby = NewEmbyService(b.cfg, b.log, b.repos).SetTMDbProvider(b.c.TMDb).SetAdultProvider(b.c.Scraper.adult)
+	// 人员接口与 Emby 的 People/Persons 共用同一份查询视图。
+	b.c.Emby.SetPersonQuery(b.c.PersonQuery)
 	// 发现类查询（NextUp / Similar / Genres）：Emby 兼容层与媒体库筛选共用。
 	b.c.Discovery = NewMediaDiscoveryService(b.log, b.repos)
 	b.c.Emby.SetDiscovery(b.c.Discovery)
