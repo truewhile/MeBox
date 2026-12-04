@@ -154,6 +154,9 @@ func (s *PersonSyncService) SyncMediaCredits(ctx context.Context, mediaID string
 
 // upsertRelation 先按 tmdb_person_id upsert 人员行，再写关系行，并把幂等键
 // 记进 keep 供 PruneMediaPeople 清理旧关系。
+//
+// 角色名走中文优先合并：关系行里旧值有中文、新值（TMDb 的 character）是英文时
+// 保留旧值，避免重抓把 Emby / NFO 写进来的「王永章」换成「Wang Yongzhang」。
 func (s *PersonSyncService) upsertRelation(
 	ctx context.Context,
 	mediaID string,
@@ -162,16 +165,27 @@ func (s *PersonSyncService) upsertRelation(
 	order int,
 	keep map[string]struct{},
 ) error {
-	stored, err := s.repo.UpsertPerson(ctx, person)
+	stored, err := s.upsertPerson(ctx, person)
 	if err != nil {
 		return fmt.Errorf("upsert person %d: %w", person.TMDBPersonID, err)
+	}
+	job = strings.TrimSpace(job)
+	mergedRole := strings.TrimSpace(role)
+	if mergedRole != "" {
+		existing, err := s.repo.GetMediaPerson(ctx, mediaID, stored.ID, kind, job)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			mergedRole = preferCJK(existing.Role, mergedRole)
+		}
 	}
 	rel := &model.MediaPerson{
 		MediaID:      mediaID,
 		PersonID:     stored.ID,
 		Kind:         kind,
-		Role:         strings.TrimSpace(role),
-		Job:          strings.TrimSpace(job),
+		Role:         mergedRole,
+		Job:          job,
 		Department:   strings.TrimSpace(department),
 		Order:        order,
 		TMDBPersonID: stored.TMDBPersonID,
@@ -181,6 +195,73 @@ func (s *PersonSyncService) upsertRelation(
 	}
 	keep[rel.Key()] = struct{}{}
 	return nil
+}
+
+// upsertPerson 落库人员行，并在必要时把同名的本地行「收养」为这个 TMDb id。
+//
+// 库里同一演员常常有两行：一行来自 Emby / NFO（tmdb_person_id 为空，名字是中文），
+// 一行来自 TMDb 采集（有 tmdb id）。不收养就会永久重复，人员页出现两个姜武。
+// 规则：
+//   - 已有同 tmdb id 的行 → 照常 upsert，字段合并口径不变；
+//   - 精确同名、且那行没有 tmdb id → 收养（合并成一行）；
+//   - 精确同名、但那行已有别的 tmdb id → 不合并，按新行插入（可能是同名不同人）。
+func (s *PersonSyncService) upsertPerson(ctx context.Context, person *model.Person) (*model.Person, error) {
+	stored, err := s.repo.GetPersonByTMDBID(ctx, person.TMDBPersonID)
+	if err != nil {
+		return nil, err
+	}
+	if stored != nil {
+		return s.repo.UpsertPerson(ctx, person)
+	}
+	local, err := s.repo.FindPersonByNameExact(ctx, person.Name)
+	if err != nil {
+		return nil, err
+	}
+	if local == nil || local.TMDBPersonID != 0 {
+		return s.repo.UpsertPerson(ctx, person)
+	}
+	return s.adoptLocalPerson(ctx, local, person)
+}
+
+// adoptLocalPerson 把命中同名的本地人员行认领为当前 TMDb 人员。
+//
+// 合并口径是中文优先：人名取 preferCJK，原名 / 简介 / 知名作品只在本地为空时
+// 才用 TMDb 的值，头像、性别、热度同理只补空——本地那行往往是 Emby 灌进来的
+// 完整中文数据，不能被 TMDb 在 zh-CN 下的空字段清掉。
+func (s *PersonSyncService) adoptLocalPerson(ctx context.Context, local, incoming *model.Person) (*model.Person, error) {
+	patch := repository.PersonAdoptPatch{
+		TMDBPersonID: incoming.TMDBPersonID,
+		Source:       incoming.Source,
+		Name:         preferCJK(local.Name, incoming.Name),
+		OriginalName: preferCJKIfEmpty(local.OriginalName, incoming.OriginalName),
+		Overview:     preferCJKIfEmpty(local.Overview, incoming.Overview),
+		ProfileURL:   strings.TrimSpace(local.ProfileURL),
+		KnownFor:     preferCJKIfEmpty(local.KnownFor, incoming.KnownFor),
+		Gender:       local.Gender,
+		Popularity:   local.Popularity,
+	}
+	if patch.Name == "" {
+		// name 是 not null 列，精确匹配命中的行理论上一定有值，这里只做兜底。
+		patch.Name = strings.TrimSpace(incoming.Name)
+	}
+	if patch.ProfileURL == "" {
+		patch.ProfileURL = strings.TrimSpace(incoming.ProfileURL)
+	}
+	if patch.Gender <= 0 {
+		patch.Gender = incoming.Gender
+	}
+	if patch.Popularity <= 0 {
+		patch.Popularity = incoming.Popularity
+	}
+	stored, err := s.repo.AdoptPersonTMDBID(ctx, local.ID, patch)
+	if err != nil {
+		return nil, fmt.Errorf("adopt person %s: %w", local.ID, err)
+	}
+	s.log.Debug("收养同名本地人员行",
+		zap.String("person_id", local.ID),
+		zap.Int64("tmdb_person_id", incoming.TMDBPersonID),
+	)
+	return stored, nil
 }
 
 // personFromCredit 把 credits 成员转成人员行。credits 能给的字段只有这些，

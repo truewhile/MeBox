@@ -58,6 +58,23 @@ func personCreditAssignments() map[string]any {
 	}
 }
 
+// PersonAdoptPatch 是「收养」本地人员行时允许改的字段。
+//
+// 收养＝把一行 tmdb_person_id 为空的本地数据（Emby / NFO 灌进来的中文人员）
+// 认领到某个 TMDb id 上。和 PersonDetailPatch 一样用白名单结构体，避免调用方
+// 顺手把 created_at 之类的字段带进来。
+type PersonAdoptPatch struct {
+	TMDBPersonID int64
+	Source       string
+	Name         string
+	OriginalName string
+	ProfileURL   string
+	Overview     string
+	KnownFor     string
+	Gender       int
+	Popularity   float64
+}
+
 // personDetailAssignments 是详情补全的冲突处理：旧值非空一律保留，只补空字段。
 //
 // CASE 的条件看旧列（persons.<column>），命中就保留旧值。这样 zh-CN 返回空
@@ -105,6 +122,42 @@ func (r *PersonRepository) UpsertPerson(ctx context.Context, p *model.Person) (*
 	return stored, nil
 }
 
+// AdoptPersonTMDBID 把一行本地人员（tmdb_person_id 为空或 0）认领到指定 TMDb id。
+//
+// 只写 patch 给出的字段，名字 / 简介的中文优先合并在 service 层算好再传进来；
+// 这里不重算，保持仓储层只做持久化。调用方必须先按 tmdb id 查过：库里没有
+// 别的行占用它，否则会撞 persons.tmdb_person_id 的唯一索引。
+func (r *PersonRepository) AdoptPersonTMDBID(ctx context.Context, personID string, patch PersonAdoptPatch) (*model.Person, error) {
+	personID = strings.TrimSpace(personID)
+	if personID == "" {
+		return nil, errors.New("person: id 必填")
+	}
+	if patch.TMDBPersonID <= 0 {
+		return nil, errors.New("person: tmdb_person_id 必须大于 0")
+	}
+	source := strings.TrimSpace(patch.Source)
+	if source == "" {
+		source = model.PersonSourceTMDB
+	}
+	updates := map[string]any{
+		"tmdb_person_id": patch.TMDBPersonID,
+		"source":         source,
+		"name":           strings.TrimSpace(patch.Name),
+		"original_name":  strings.TrimSpace(patch.OriginalName),
+		"profile_url":    strings.TrimSpace(patch.ProfileURL),
+		"overview":       strings.TrimSpace(patch.Overview),
+		"known_for":      strings.TrimSpace(patch.KnownFor),
+		"gender":         patch.Gender,
+		"popularity":     patch.Popularity,
+	}
+	if err := r.db.WithContext(ctx).Model(&model.Person{}).
+		Where("id = ?", personID).
+		Updates(updates).Error; err != nil {
+		return nil, fmt.Errorf("adopt person %s: %w", personID, err)
+	}
+	return r.GetPersonByID(ctx, personID)
+}
+
 // UpsertMediaPerson 按 (media_id, person_id, kind, job) 幂等写入关系行。
 func (r *PersonRepository) UpsertMediaPerson(ctx context.Context, mp *model.MediaPerson) error {
 	if mp == nil || strings.TrimSpace(mp.MediaID) == "" || strings.TrimSpace(mp.PersonID) == "" {
@@ -135,6 +188,31 @@ func (r *PersonRepository) UpsertMediaPerson(ctx context.Context, mp *model.Medi
 		return fmt.Errorf("upsert media person: %w", err)
 	}
 	return nil
+}
+
+// GetMediaPerson 按幂等键 (media_id, person_id, kind, job) 取一条关系行，
+// 未找到返回 (nil, nil)。
+//
+// 写入前读旧值用：角色名是「中文优先」合并，英文不能覆盖已有的中文角色名。
+func (r *PersonRepository) GetMediaPerson(ctx context.Context, mediaID, personID, kind, job string) (*model.MediaPerson, error) {
+	mediaID = strings.TrimSpace(mediaID)
+	personID = strings.TrimSpace(personID)
+	kind = strings.TrimSpace(kind)
+	job = strings.TrimSpace(job)
+	if mediaID == "" || personID == "" {
+		return nil, nil
+	}
+	var row model.MediaPerson
+	err := r.db.WithContext(ctx).
+		Where("media_id = ? AND person_id = ? AND kind = ? AND job = ?", mediaID, personID, kind, job).
+		First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get media person: %w", err)
+	}
+	return &row, nil
 }
 
 // ListMediaPeople 返回一条媒体的全部关系行，按 cast 在前、order 升序排列。
@@ -355,6 +433,33 @@ func (r *PersonRepository) FindPersonByName(ctx context.Context, name string) (*
 		return &row, nil
 	}
 	return nil, nil
+}
+
+// FindPersonByNameExact 按名字精确匹配一行人员，用于把本地（Emby / NFO）
+// 人员行认领到 TMDb id。
+//
+// 排序固定为「已有 tmdb id 的行优先、再按 updated_at 倒序」：同一演员在库里
+// 可能同时在多行同名人员上出现，调用方拿到的第一行就是最该被当成正主的那个。
+// 只做 name = ?，不做模糊匹配——同名不同人（两个「张伟」）不能靠模糊匹配合并。
+// 未命中返回 (nil, nil)。
+func (r *PersonRepository) FindPersonByNameExact(ctx context.Context, name string) (*model.Person, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, nil
+	}
+	var row model.Person
+	err := r.db.WithContext(ctx).
+		Where("name = ?", name).
+		Order("CASE WHEN tmdb_person_id IS NULL OR tmdb_person_id = 0 THEN 1 ELSE 0 END").
+		Order("updated_at desc").
+		First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find person by name exact: %w", err)
+	}
+	return &row, nil
 }
 
 // GetPersonByTMDBID 按 TMDb id 查人员行，未找到返回 (nil, nil)。

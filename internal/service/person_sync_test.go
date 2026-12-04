@@ -346,3 +346,170 @@ func TestPersonSyncEmptyCreditsDoesNotFail(t *testing.T) {
 		t.Fatalf("media_people = %d, want 0", got)
 	}
 }
+
+// TestPersonSyncAdoptsLocalPersonByName 覆盖「同名收养」：Emby / NFO 先灌进来一行
+// 没有 tmdb id 的中文人员，同步 TMDb credits 时应当把这行认领成该 tmdb id，
+// 行数不增加，中文简介与既有字段保留。
+func TestPersonSyncAdoptsLocalPersonByName(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"credits": map[string]any{
+				"cast": []map[string]any{
+					{"id": 101, "name": "姜武", "character": "Wang Yongzhang", "profile_path": "/jw.jpg",
+						"order": 0, "popularity": 7.5, "known_for_department": "Acting", "gender": 2},
+				},
+				"crew": []map[string]any{},
+			},
+		})
+	})
+	svc, db := newPersonSyncTestService(t, mux)
+
+	// Emby / NFO 灌进来的中文行：没有 tmdb id，只有中文简介。
+	local := &model.Person{
+		ID:       "local-jw",
+		Name:     "姜武",
+		Source:   model.PersonSourceLocal,
+		Overview: "中文简介：姜武，中国演员。",
+	}
+	if err := db.Create(local).Error; err != nil {
+		t.Fatalf("seed local person: %v", err)
+	}
+
+	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+		t.Fatalf("sync credits: %v", err)
+	}
+	// 重抓一次仍然一行：收养本身必须幂等。
+	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+		t.Fatalf("sync credits #2: %v", err)
+	}
+
+	if got := countRows(t, db, &model.Person{}); got != 1 {
+		t.Fatalf("persons = %d, want 1 (本地行应被收养而不是新增)", got)
+	}
+	var adopted model.Person
+	if err := db.Where("id = ?", "local-jw").First(&adopted).Error; err != nil {
+		t.Fatalf("load adopted person: %v", err)
+	}
+	if adopted.TMDBPersonID != 101 {
+		t.Fatalf("tmdb_person_id = %d, want 101", adopted.TMDBPersonID)
+	}
+	if adopted.Source != model.PersonSourceTMDB {
+		t.Fatalf("source = %q, want %q", adopted.Source, model.PersonSourceTMDB)
+	}
+	if adopted.Name != "姜武" {
+		t.Fatalf("name = %q, want 姜武", adopted.Name)
+	}
+	if adopted.Overview != "中文简介：姜武，中国演员。" {
+		t.Fatalf("overview 被覆盖: %q", adopted.Overview)
+	}
+	if adopted.ProfileURL != "https://image.example/t/p/w300/jw.jpg" {
+		t.Fatalf("profile_url = %q, want TMDb 头像补齐", adopted.ProfileURL)
+	}
+
+	var rel model.MediaPerson
+	if err := db.Where("media_id = ? AND kind = ?", "m-1", model.MediaPersonKindCast).First(&rel).Error; err != nil {
+		t.Fatalf("load cast relation: %v", err)
+	}
+	if rel.PersonID != "local-jw" || rel.TMDBPersonID != 101 {
+		t.Fatalf("关系行没有指向被收养的行: %#v", rel)
+	}
+}
+
+// TestPersonSyncSameNameDifferentTMDBIDInsertsNew 覆盖「同名但不是同一人」：
+// 精确同名的那行已经有别的 tmdb id 时不能合并，必须按新行插入。
+func TestPersonSyncSameNameDifferentTMDBIDInsertsNew(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"credits": map[string]any{
+				"cast": []map[string]any{{"id": 101, "name": "张伟", "character": "主角", "order": 0}},
+				"crew": []map[string]any{},
+			},
+		})
+	})
+	svc, db := newPersonSyncTestService(t, mux)
+
+	// 库里已有一个同名但属于另一个 TMDb id 的人。
+	other := &model.Person{ID: "local-zw", Name: "张伟", Source: model.PersonSourceTMDB, TMDBPersonID: 555}
+	if err := db.Create(other).Error; err != nil {
+		t.Fatalf("seed other person: %v", err)
+	}
+
+	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+		t.Fatalf("sync credits: %v", err)
+	}
+
+	if got := countRows(t, db, &model.Person{}); got != 2 {
+		t.Fatalf("persons = %d, want 2 (同名不同 tmdb id 不合并)", got)
+	}
+	var kept model.Person
+	if err := db.Where("id = ?", "local-zw").First(&kept).Error; err != nil {
+		t.Fatalf("load kept person: %v", err)
+	}
+	if kept.TMDBPersonID != 555 {
+		t.Fatalf("已有行被改写: tmdb_person_id = %d, want 555", kept.TMDBPersonID)
+	}
+	var added model.Person
+	if err := db.Where("tmdb_person_id = ?", 101).First(&added).Error; err != nil {
+		t.Fatalf("load new person: %v", err)
+	}
+	if added.ID == "local-zw" {
+		t.Fatalf("应该插入新行，实际复用了旧行 %s", added.ID)
+	}
+}
+
+// TestPersonSyncRoleKeepsCJK 覆盖角色名中文优先：TMDb 只给英文 character，
+// 重抓不能把 Emby / NFO 写进来的中文角色名换掉；中文新值仍可刷新。
+func TestPersonSyncRoleKeepsCJK(t *testing.T) {
+	var character atomic.Value
+	character.Store("王永章")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"credits": map[string]any{
+				"cast": []map[string]any{
+					{"id": 101, "name": "姜武", "character": character.Load().(string), "order": 0},
+				},
+				"crew": []map[string]any{},
+			},
+		})
+	})
+	svc, db := newPersonSyncTestService(t, mux)
+
+	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+		t.Fatalf("sync credits: %v", err)
+	}
+	loadRole := func() string {
+		t.Helper()
+		var rel model.MediaPerson
+		if err := db.Where("media_id = ? AND kind = ?", "m-1", model.MediaPersonKindCast).First(&rel).Error; err != nil {
+			t.Fatalf("load cast relation: %v", err)
+		}
+		return rel.Role
+	}
+	if got := loadRole(); got != "王永章" {
+		t.Fatalf("role = %q, want 王永章", got)
+	}
+
+	// TMDb 重抓给英文角色名：中文不能被覆盖。
+	character.Store("Wang Yongzhang")
+	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+		t.Fatalf("sync credits #2: %v", err)
+	}
+	if got := loadRole(); got != "王永章" {
+		t.Fatalf("role 被英文覆盖: %q", got)
+	}
+	if got := countRows(t, db, &model.MediaPerson{}); got != 1 {
+		t.Fatalf("media_people = %d, want 1", got)
+	}
+
+	// 换成中文新值仍然要刷新，否则 TMDb 修了角色名也同步不进来。
+	character.Store("王永章（少年）")
+	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+		t.Fatalf("sync credits #3: %v", err)
+	}
+	if got := loadRole(); got != "王永章（少年）" {
+		t.Fatalf("中文新值没有刷新: %q", got)
+	}
+}
