@@ -33,7 +33,13 @@ export function PersonAvatar({
   const [failedCount, setFailedCount] = useState(0)
   const artwork = variant === 'portrait' ? ARTWORK.posterDetail : ARTWORK.posterTiny
   const sources = [personImageURL(id, artwork)]
-  if (profileUrl) sources.push(imageURL(profileUrl, undefined, artwork))
+  if (profileUrl) {
+    // 走图片代理能吃到缓存，但代理会拒绝内网地址（如局域网 Emby），
+    // 所以再补一条原样直连：代理失败时浏览器直接取远端图。
+    const proxied = imageURL(profileUrl, undefined, artwork)
+    if (proxied && proxied !== profileUrl) sources.push(proxied)
+    sources.push(profileUrl)
+  }
   const src = sources[failedCount]
   const initial = name.trim().charAt(0).toUpperCase() || '?'
 

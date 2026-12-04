@@ -10,7 +10,8 @@ const ROLE_LABELS: Record<string, string> = {
 }
 
 /**
- * 媒体详情页的演职人员横排：圆形头像 + 姓名 + 角色名，点击进 /persons/:id。
+ * 媒体详情页的演职人员横排：方形头像 + 姓名 + 角色名，点击进 /persons/:id。
+ * 用方形而不是圆形：人物照多是竖构图，圆形裁切会把头部切掉。
  * 没有 people 数据（老数据 / 刮削未回填）时整块不渲染，避免留白。
  */
 export function MediaDetailCast({ people }: { people?: MediaPerson[] }) {
@@ -28,8 +29,8 @@ export function MediaDetailCast({ people }: { people?: MediaPerson[] }) {
               to={`/persons/${person.id}`}
               className="group w-20 shrink-0 text-center"
             >
-              <div className="mx-auto h-16 w-16 overflow-hidden rounded-full border border-[var(--app-border)] bg-[var(--app-hover)]">
-                <PersonAvatar id={person.id} name={person.name} profileUrl={person.profile_url} />
+              <div className="mx-auto aspect-[2/3] w-16 overflow-hidden rounded-lg border border-[var(--app-border)] bg-[var(--app-hover)]">
+                <PersonAvatar id={person.id} name={person.name} profileUrl={person.profile_url} shape="square" />
               </div>
               <p className="mt-2 line-clamp-2 text-xs font-bold leading-tight text-[var(--app-text)] transition-colors group-hover:text-brand-500">
                 {person.name}
