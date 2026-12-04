@@ -1,3 +1,5 @@
+import type { MediaPerson } from './person'
+
 export interface Media {
   id: string
   availability_state?: 'available' | 'missing' | string
@@ -47,6 +49,8 @@ export interface Media {
   is_duplicate?: boolean
   duplicate_of?: string
   versions?: Media[]
+  /** 演职人员（后端回填；老数据可能没有该字段）。 */
+  people?: MediaPerson[]
   created_at: string
   updated_at: string
 }

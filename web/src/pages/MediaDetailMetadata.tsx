@@ -9,7 +9,7 @@ type MediaDetailMetadataProps = {
 export function MediaDetailMetadata({ media }: MediaDetailMetadataProps) {
   const heading = media.episode_title?.trim() || media.title
   const showTitleContext = Boolean(media.episode_title?.trim() && media.title && media.title !== heading)
-  const genres = parseCSV(media.genres)
+  const genres = realGenres(media)
   const languages = parseCSV(media.languages)
   const countries = parseCSV(media.countries)
   const hasTaxonomy = genres.length > 0 || languages.length > 0 || countries.length > 0
@@ -62,10 +62,10 @@ export function MediaDetailMetadata({ media }: MediaDetailMetadataProps) {
 
       {hasTaxonomy && (
         <div className="space-y-3">
-          <MetadataRow label="类型流派" values={parseCSV(media.genres)} tone="brand" />
-          <MetadataRow label="语言" values={parseCSV(media.languages)} />
-          <MetadataRow label="国家/地区" values={parseCSV(media.countries)} />
-          </div>
+          <MetadataRow label="类型流派" values={genres} tone="brand" />
+          <MetadataRow label="语言" values={languages} />
+          <MetadataRow label="国家/地区" values={countries} />
+        </div>
       )}
     </>
   )
@@ -130,4 +130,18 @@ function fmtSize(bytes: number): string {
 function parseCSV(s?: string): string[] {
   if (!s) return []
   return s.split(',').map((x) => x.trim()).filter(Boolean)
+}
+
+/**
+ * 类型流派只留真类型。
+ *
+ * 后端历史数据把演员名写进了 genres（同一个人既出现在类型里又在演职人员里）。
+ * 有 people 时把同名条目剔掉；没有 people 数据时原样返回，不做猜测性过滤。
+ */
+function realGenres(media: Media): string[] {
+  const genres = parseCSV(media.genres)
+  const people = media.people
+  if (!people || people.length === 0) return genres
+  const castNames = new Set(people.map((person) => person.name.trim().toLowerCase()).filter(Boolean))
+  return genres.filter((genre) => !castNames.has(genre.trim().toLowerCase()))
 }

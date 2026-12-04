@@ -13,6 +13,7 @@ import { isDirectStreamMedia } from './playerPageModel'
 import { canContinuePlaying, continueButtonLabel, type MediaDetailResume } from './mediaDetailResumeModel'
 import { MediaDetailAdminPanel } from './MediaDetailAdminPanel'
 import { MediaDetailPoster } from './MediaDetailArtwork'
+import { MediaDetailCast } from './MediaDetailCast'
 import { MediaDetailMetadata } from './MediaDetailMetadata'
 import { mediaDetailScrapeMediaType } from './MediaDetailPageModel'
 
@@ -189,6 +190,7 @@ export function MediaDetailMainContent({
           />
           <MediaVersionSwitcher media={media} />
         </div>
+        <MediaDetailCast people={media.people} />
         {isAdmin && (
           <MediaDetailAdminPanel
             media={media}

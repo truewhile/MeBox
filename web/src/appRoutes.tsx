@@ -12,6 +12,7 @@ const PlaylistDetailPageLoader = () =>
   import('./pages/PlaylistDetailPage').then((m) => ({ default: m.PlaylistDetailPage }))
 const MediaDetailPageLoader = () =>
   import('./pages/MediaDetailPage').then((m) => ({ default: m.MediaDetailPage }))
+const PersonPageLoader = () => import('./pages/PersonPage').then((m) => ({ default: m.PersonPage }))
 const PlayerPageLoader = () => import('./pages/PlayerPage').then((m) => ({ default: m.PlayerPage }))
 const WatchHistoryPageLoader = () =>
   import('./pages/WatchHistoryPage').then((m) => ({ default: m.WatchHistoryPage }))
@@ -26,6 +27,7 @@ const MediaSearchPage = lazy(MediaSearchPageLoader)
 const PlaylistsPage = lazy(PlaylistsPageLoader)
 const PlaylistDetailPage = lazy(PlaylistDetailPageLoader)
 const MediaDetailPage = lazy(MediaDetailPageLoader)
+const PersonPage = lazy(PersonPageLoader)
 const PlayerPage = lazy(PlayerPageLoader)
 const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })))
 const ProfilePage = lazy(() => import('./pages/ProfilePage').then((m) => ({ default: m.ProfilePage })))
@@ -113,6 +115,7 @@ export const appRoutes: AppRoute[] = [
   { path: 'playlists', element: <PlaylistsPage /> },
   { path: 'playlist/:id', element: <PlaylistDetailPage /> },
   { path: 'media/:id', element: <MediaDetailPage /> },
+  { path: 'persons/:id', element: <PersonPage /> },
   { path: 'play/:id', element: <PlayerPage /> },
   { path: 'profile', element: <ProfilePage /> },
   { path: 'dlna', element: <DlnaPage /> },

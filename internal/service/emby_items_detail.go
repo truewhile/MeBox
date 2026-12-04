@@ -59,7 +59,7 @@ func (e *EmbyService) Item(ctx context.Context, mediaID, userID string) (map[str
 		} else if ok {
 			item := e.seasonPayload(season)
 			if media := seriesPeopleMedia(season.Series); media != nil {
-				item["People"] = e.resolveMediaPeople(ctx, media)
+				item["People"] = e.peoplePayload(ctx, media)
 			}
 			return item, nil
 		}
@@ -70,7 +70,7 @@ func (e *EmbyService) Item(ctx context.Context, mediaID, userID string) (map[str
 		} else if ok {
 			item := e.seriesPayload(series)
 			if media := seriesPeopleMedia(series); media != nil {
-				item["People"] = e.resolveMediaPeople(ctx, media)
+				item["People"] = e.peoplePayload(ctx, media)
 			}
 			return item, nil
 		}
@@ -85,7 +85,7 @@ func (e *EmbyService) Item(ctx context.Context, mediaID, userID string) (map[str
 		} else if ok {
 			item := e.seriesPayload(series)
 			if media := seriesPeopleMedia(series); media != nil {
-				item["People"] = e.resolveMediaPeople(ctx, media)
+				item["People"] = e.peoplePayload(ctx, media)
 			}
 			return item, nil
 		}
@@ -785,7 +785,7 @@ func (e *EmbyService) itemPayload(ctx context.Context, m *model.Media, fav bool,
 		item["PremiereDate"] = premiered
 	}
 	if includePeople {
-		item["People"] = e.resolveMediaPeople(ctx, m)
+		item["People"] = e.peoplePayload(ctx, m)
 	}
 	// Emby/Jellyfin 对「不适用」的字段是直接不下发（JSON 里没有该键），而不是下发
 	// 空串或占位值。电影等非剧集条目没有季/剧归属，小幻影视（RodelPlayer）2.2610

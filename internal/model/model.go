@@ -72,5 +72,7 @@ func AllModels() []interface{} {
 		&ReaderReplaceRule{},
 		&ReaderProfile{},
 		&ReaderBookGroups{},
+		&Person{},
+		&MediaPerson{},
 	}
 }

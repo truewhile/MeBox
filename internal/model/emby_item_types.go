@@ -138,6 +138,7 @@ type EmbyPersonInfo struct {
 	PrimaryImageTag string     `json:"PrimaryImageTag,omitempty"`
 	Overview        string     `json:"Overview,omitempty"`
 	BirthDate       string     `json:"BirthDate,omitempty"`
+	PlaceOfBirth    string     `json:"PlaceOfBirth,omitempty"`
 	ProductionYear  int        `json:"ProductionYear,omitempty"`
 	EndDate         string     `json:"EndDate,omitempty"`
 	PremiereDate    *time.Time `json:"PremiereDate,omitempty"`

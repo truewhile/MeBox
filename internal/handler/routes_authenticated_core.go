@@ -75,7 +75,21 @@ func registerAuthedMediaRoutes(authed *gin.RouterGroup, svc *service.Container) 
 	authed.GET("/subtitles/:id", serveSubtitleHandler(svc))
 	authed.GET("/subtitles/:id/ass", serveASSSubtitleHandler(svc))
 	authed.POST("/media/:id/nfo", middleware.AdminRequired(), exportNFOHandler(svc))
+	// 人员采集运维入口：同步跑一次演职员采集 + 简介补全，返回落库统计。
+	authed.POST("/media/:id/people/refresh", middleware.AdminRequired(), refreshMediaPeopleHandler(svc))
 	authed.POST("/libraries/:id/nfo", middleware.AdminRequired(), exportLibraryNFOHandler(svc))
+	registerAuthedPersonRoutes(authed, svc)
+}
+
+// registerAuthedPersonRoutes 挂人员查询接口（persons / media_people 的读接口）。
+//
+// 与媒体接口同一组鉴权：人员页从媒体详情跳进来，不应出现「能看片不能看演员」
+// 的权限断层。头像单独一个路由，前端 <img> 直接引用。
+func registerAuthedPersonRoutes(authed *gin.RouterGroup, svc *service.Container) {
+	authed.GET("/persons", listPersonsHandler(svc))
+	authed.GET("/persons/:id", getPersonHandler(svc))
+	authed.GET("/persons/:id/image", personImageHandler(svc))
+	authed.HEAD("/persons/:id/image", personImageHandler(svc))
 }
 
 func registerAuthedPlaybackAndProxyRoutes(authed *gin.RouterGroup, svc *service.Container) {

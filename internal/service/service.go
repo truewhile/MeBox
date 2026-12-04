@@ -31,6 +31,8 @@ type Container struct {
 	Transcoder       *TranscoderService
 	FFprobe          *FFprobeService
 	TMDb             *TMDbProvider
+	Persons          *PersonSyncService
+	PersonQuery      *PersonQueryService
 	Bangumi          *BangumiProvider
 	TheTVDB          *TheTVDBProvider
 	Fanart           *FanartProvider

@@ -39,6 +39,7 @@ type Container struct {
 	ScrapeTask     *ScrapeTaskRepository
 	EmbyMount      *EmbyMountRepository
 	Reader         *ReaderRepository
+	Person         *PersonRepository
 }
 
 // New 将每个 repository 连接到单个 *gorm.DB。
@@ -74,5 +75,6 @@ func New(db *gorm.DB) *Container {
 		ScrapeTask:     &ScrapeTaskRepository{db: db},
 		EmbyMount:      &EmbyMountRepository{db: db},
 		Reader:         &ReaderRepository{db: db},
+		Person:         &PersonRepository{db: db},
 	}
 }

@@ -205,7 +205,10 @@ func registerEmbyAuthenticatedItemRoutes(auth *gin.RouterGroup, svc *service.Con
 	auth.GET("/Items/:id/MediaSegments", embyMediaSegmentsHandler(svc))
 	auth.GET("/Users/:userId/Items/:id/MediaSegments", embyMediaSegmentsHandler(svc))
 	auth.GET("/Artists", embyEmptyItemsHandler(svc))
-	auth.GET("/Persons", embyEmptyItemsHandler(svc))
+	auth.GET("/Persons", embyPersonsHandler(svc))
+	// 官方客户端的详情页会用 /Persons/{Name} 取单个人员（Name 是显示名称，
+	// 部分客户端传 Id）。必须同时注册大小写两种写法，客户端不带重定向跟随。
+	auth.GET("/Persons/:name", embyPersonByNameHandler(svc))
 	auth.GET("/Genres", embyGenresHandler(svc))
 	auth.GET("/Shows/Upcoming", embyEmptyItemsHandler(svc))
 	auth.GET("/Users/:userId/Shows/Upcoming", embyEmptyItemsHandler(svc))

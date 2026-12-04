@@ -32,6 +32,11 @@ func (o *OrganizerService) persistOrganizedSourceMetadata(ctx context.Context, p
 			zap.String("library_id", libraryID),
 			zap.Error(err))
 	}
+	// 整理入库的新行同样没人：tm_db_id 已经有了，直接补一次演职员。
+	if media.TMDbID > 0 && o.scraper != nil {
+		o.scraper.scheduleMediaCreditsSyncIfMissing(ctx, media.ID, media.TMDbID,
+			personCreditsMediaType(media.SeasonNum, media.EpisodeNum, ""))
+	}
 }
 
 func organizedSourceMediaFromPlan(libraryID string, plan organizeSourceFilePlan) *model.Media {
