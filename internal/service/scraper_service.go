@@ -26,6 +26,10 @@ type ScraperService struct {
 	cache   *RuntimeCacheService
 	images  *ImageProxy
 
+	// persons 是人员采集服务（演职员 → persons / media_people）。nil 时所有
+	// 触发点安全空转：测试与未配置的部署不需要额外判空。
+	persons *PersonSyncService
+
 	// Caches provider-chain results keyed by media kind/query/year. Per-instance
 	// so services with different provider config never share results.
 	lookupCache *scrapeLookupCache
@@ -72,6 +76,17 @@ func (s *ScraperService) SetRuntimeCache(cache *RuntimeCacheService) *ScraperSer
 func (s *ScraperService) SetImageProxy(images *ImageProxy) *ScraperService {
 	if s != nil {
 		s.images = images
+	}
+	return s
+}
+
+// SetPersonSync 注入人员采集服务，返回自身以支持链式装配。
+//
+// 刮削/整理写库成功后由 Scraper 负责触发采集（见 person_credits_trigger.go），
+// 所以装配顺序必须是 Persons 先于 SetPersonSync。
+func (s *ScraperService) SetPersonSync(persons *PersonSyncService) *ScraperService {
+	if s != nil {
+		s.persons = persons
 	}
 	return s
 }

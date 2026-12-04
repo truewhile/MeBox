@@ -154,6 +154,24 @@ func (r *PersonRepository) ListMediaPeople(ctx context.Context, mediaID string) 
 	return rows, nil
 }
 
+// CountMediaPeople 返回一条媒体的关系行数，采集前判空用。
+//
+// 只取 count：调用方只关心「有没有演职员」，把关系行整行读出来再数长度会
+// 让批量补采时的判空变成几十倍的数据读取。
+func (r *PersonRepository) CountMediaPeople(ctx context.Context, mediaID string) (int64, error) {
+	mediaID = strings.TrimSpace(mediaID)
+	if mediaID == "" {
+		return 0, nil
+	}
+	var count int64
+	if err := r.db.WithContext(ctx).Model(&model.MediaPerson{}).
+		Where("media_id = ?", mediaID).
+		Count(&count).Error; err != nil {
+		return 0, fmt.Errorf("count media people: %w", err)
+	}
+	return count, nil
+}
+
 // PruneMediaPeople 删除该媒体下不在 keep 集合里的关系行。
 //
 // 重抓时演职员表可能变短（换角、TMDb 修数据），只 upsert 不清理会留下幽灵

@@ -223,6 +223,17 @@ func mainCrewJobs(crew TMDbCreditCrew) []string {
 	return jobs
 }
 
+// CountMediaPeople 返回一条媒体已入库的关系行数，采集前判空用。
+//
+// 用独立的 count 查询而不是 ListMediaPeople：批量补采时只想知道「有没有」，
+// 把几十行带 role / job 的关系行整行拉出来纯属浪费。
+func (s *PersonSyncService) CountMediaPeople(ctx context.Context, mediaID string) (int64, error) {
+	if s == nil || s.repo == nil {
+		return 0, nil
+	}
+	return s.repo.CountMediaPeople(ctx, mediaID)
+}
+
 // EnrichPerson 用 /person/{id} 补全人员详情，只填空字段。
 //
 // TMDb 的 zh-CN biography 经常为空，重复采集不能把之前补好的内容清掉；

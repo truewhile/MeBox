@@ -98,6 +98,9 @@ func (b *serviceContainerBuilder) initProviderServices() {
 	)
 	b.c.Scraper.SetRuntimeCache(b.c.Cache)
 	b.c.Scraper.SetDouban(b.c.Douban)
+	// 刮削/整理/扫描写库成功后由 Scraper 触发人员采集（演职员表）。
+	// 必须在 Persons 构造之后调用，否则触发点会静默空转。
+	b.c.Scraper.SetPersonSync(b.c.Persons)
 }
 
 func (b *serviceContainerBuilder) configureMediaSearchBackend() {

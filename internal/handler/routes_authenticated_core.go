@@ -75,6 +75,8 @@ func registerAuthedMediaRoutes(authed *gin.RouterGroup, svc *service.Container) 
 	authed.GET("/subtitles/:id", serveSubtitleHandler(svc))
 	authed.GET("/subtitles/:id/ass", serveASSSubtitleHandler(svc))
 	authed.POST("/media/:id/nfo", middleware.AdminRequired(), exportNFOHandler(svc))
+	// 人员采集运维入口：同步跑一次演职员采集 + 简介补全，返回落库统计。
+	authed.POST("/media/:id/people/refresh", middleware.AdminRequired(), refreshMediaPeopleHandler(svc))
 	authed.POST("/libraries/:id/nfo", middleware.AdminRequired(), exportLibraryNFOHandler(svc))
 	registerAuthedPersonRoutes(authed, svc)
 }

@@ -224,6 +224,12 @@ func (s *ScannerService) finishLocalLibraryScan(ctx context.Context, lib *model.
 	})
 	s.invalidateMediaCache(ctx)
 
+	// 扫描后增量补采人员：只挑「已匹配、有 tm_db_id、但 media_people 为空」的行，
+	// 限并发 2、单次最多 200 条；剩下的留给下一次扫描，避免一次扫全库把 TMDb 打爆。
+	if s.scraper != nil {
+		s.scraper.scheduleMediaPeopleBackfill(ctx)
+	}
+
 	if scanHasImportChanges(res) && autoScrape && s.scraper != nil && s.scraper.AnyEnabled() && s.autoScrapeEnabled(ctx) {
 		s.startAutoScrape(ctx, lib.ID)
 	}

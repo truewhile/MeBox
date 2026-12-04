@@ -99,6 +99,11 @@ func addOrganizedMediaMetadataUpdates(updates map[string]any, media model.Media)
 	updates["scrape_status"] = "matched"
 }
 
+// persistOrganizedMediaMetadata 把整理/重识别的元数据写回媒体行。
+//
+// 写成功后再触发人员采集（只在 media_people 为空时）：整理会把整季几百集都过一遍，
+// 这些行共用同一个 TMDb 条目，无条件刷新等于把同一批演职员重复拉 N 次；重抓刷新
+// 交给刮削路径（scheduleMediaCreditsSync）。
 func (o *OrganizerService) persistOrganizedMediaMetadata(ctx context.Context, media *model.Media) error {
 	if o == nil || o.repo == nil || o.repo.DB == nil || media == nil {
 		return nil
@@ -108,7 +113,14 @@ func (o *OrganizerService) persistOrganizedMediaMetadata(ctx context.Context, me
 	if len(updates) == 0 {
 		return nil
 	}
-	return o.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("id = ?", media.ID).Updates(updates).Error
+	if err := o.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("id = ?", media.ID).Updates(updates).Error; err != nil {
+		return err
+	}
+	if media.TMDbID > 0 && o.scraper != nil {
+		o.scraper.scheduleMediaCreditsSyncIfMissing(ctx, media.ID, media.TMDbID,
+			personCreditsMediaType(media.SeasonNum, media.EpisodeNum, ""))
+	}
+	return nil
 }
 
 func setNonEmptyUpdate(updates map[string]any, key, value string) {

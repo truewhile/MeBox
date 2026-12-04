@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -91,6 +92,37 @@ func personImageHandler(svc *service.Container) gin.HandlerFunc {
 			// 这里统一按「没有这张图」处理。
 			c.AbortWithStatus(http.StatusNotFound)
 		}
+	}
+}
+
+// refreshMediaPeopleHandler 处理 POST /api/media/:id/people/refresh。
+//
+// 同步执行一次「采集演职员 + 补前 20 人简介」，返回真实落库统计：运维核对人员页
+// 为什么是空的时，一次调用就能把数据补齐，不用去翻扫描/刮削日志。
+// 未知 id → 404；没有 tm_db_id → 400（这条媒体根本没有可采集的来源）。
+func refreshMediaPeopleHandler(svc *service.Container) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if svc.Scraper == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "scraper unavailable"})
+			return
+		}
+		result, err := svc.Scraper.RefreshMediaPeople(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			switch {
+			case errors.Is(err, service.ErrMediaNotFound):
+				c.JSON(http.StatusNotFound, gin.H{"error": "media not found"})
+			case errors.Is(err, service.ErrMediaWithoutTMDbID):
+				c.JSON(http.StatusBadRequest, gin.H{"error": "media has no tmdb id"})
+			default:
+				writeInternalOrCanceled(c, err)
+			}
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"synced":    result.Synced,
+			"relations": result.Relations,
+			"enriched":  result.Enriched,
+		})
 	}
 }
 
