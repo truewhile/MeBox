@@ -187,7 +187,8 @@ func (s *ReaderService) RemoteAudioCachePath(bookID, mediaURL string) string {
 //
 // 后缀优先：音频书籍里也会出现封面/插图（.jpg）或 HLS 播放列表（.m3u8），
 // 这些不能当成音轨整段落盘。只有后缀为空（签名直链常见形态）时才退回按
-// 书籍类型判断。
+// 书籍类型判断。B 站 DASH 音轨是 .m4s，必须命中 audioExtensions，否则会跳过
+// 分块缓存路径、把上游 567 透传给播放器。
 func IsAudioMediaURL(rawURL string, bookType int) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {

@@ -343,8 +343,11 @@ func (s *ReaderService) ImportLocalBookFromPath(
 }
 
 // audioExtensions 有声书识别的音频后缀；.strm 是播放指针，单独处理。
+//
+// .m4s 是 B 站 DASH 音轨分片（…-1-30280.m4s）：媒体代理必须把它判成音轨，
+// 才会走进分块 Range 缓存路径；漏判会整段回源被 EdgeOne 回 567。
 var audioExtensions = map[string]bool{
-	".mp3": true, ".m4a": true, ".m4b": true, ".aac": true, ".flac": true,
+	".mp3": true, ".m4a": true, ".m4b": true, ".m4s": true, ".aac": true, ".flac": true,
 	".wav": true, ".ogg": true, ".oga": true, ".opus": true, ".wma": true, ".ape": true,
 }
 

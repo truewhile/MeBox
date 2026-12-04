@@ -23,6 +23,8 @@ func TestIsAudioMediaURL(t *testing.T) {
 	}{
 		{"m4a 直链", "https://cdn.example.com/a.m4a?uid=1&vkey=x", 0, true},
 		{"mp3 直链", "https://cdn.example.com/a.MP3", 0, true},
+		{"B站 DASH 音轨 m4s", "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/17/1/1-1-30280.m4s?e=aaa", 1, true},
+		{"B站 m4s 不依赖书籍类型", "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/00/17/1/1-1-30280.m4s", 0, true},
 		{"音频书里的插图", "https://cdn.example.com/img/cover.jpg", 1, false},
 		{"HLS 播放列表", "https://cdn.example.com/index.m3u8?token=1", 1, false},
 		{"无后缀签名直链（音频书）", "https://cdn.example.com/stream?token=1", 1, true},
