@@ -4,7 +4,8 @@ package netx
 // doh.pub 会返回 Dropbox 段的假 IP，1.1.1.1 / dns.google 直连超时。因此
 // DoH 结果只能当「候选」，不能当结论。本文件实现候选池 + 自证：
 //
-//  1. 候选按优先级合并去重：MEBOX_TMDB_IPS（运维手动钉）> 内置静态表 > DoH；
+//  1. 候选按优先级合并去重：MEBOX_TMDB_IPS（运维手动钉）> 落库名单（自动发现
+//     或管理接口手动选取）> 内置静态表 > DoH；
 //  2. 每个候选做一次 TCP 443 + TLS(SNI=原域名) + GET /3/configuration 自证，
 //     200 或 401 才算真实可达（无 key 时 401 也证明打到了真服务器）；
 //  3. 通过自证的 IP 缓存 30 分钟并按最近成功排序，拨号失败即冷却 10 分钟；
@@ -12,6 +13,7 @@ package netx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -51,6 +53,14 @@ type IPPool struct {
 	// probe 可被测试替换，生产环境用 probeTMDb。
 	probe func(ctx context.Context, host string, ip net.IP) error
 
+	// applied 是落库生效的候选名单（settings netx.tmdb_ips）：由自动发现或
+	// 管理接口写入，优先级低于 MEBOX_TMDB_IPS、高于内置静态表。
+	applied []net.IP
+	// rangesURL / fetchRanges 是网段清单的注入点，只给测试与内网镜像用；
+	// 为空时按 MEBOX_TMDB_RANGES_URL、再按 AWS 官方地址。
+	rangesURL   string
+	fetchRanges func(ctx context.Context, url string) ([]byte, error)
+
 	mu       sync.Mutex
 	verified map[string][]verifiedIP
 	cooldown map[string]map[string]time.Time
@@ -71,18 +81,83 @@ func NewIPPool(resolver *Resolver) *IPPool {
 	}
 }
 
-// Candidates 合并候选来源并去重：环境变量 > 内置静态表 > DoH。
+// defaultPool 是进程级共享候选池。
 //
-// DoH 失败不影响其他来源；静态表是主兜底，环境变量供运维手动钉死。
+// 拨号器与服务层（管理接口 / 自动发现）必须共用同一个实例：名单写在池的
+// 内存里，各建一个池的话 SetApplied 只改到自己那份，拨号器完全看不到。
+var defaultPool = NewIPPool(NewDoHResolver())
+
+// DefaultPool 返回进程级共享候选池。
+func DefaultPool() *IPPool { return defaultPool }
+
+// StaticCandidateCount 返回内置静态表里的候选 IP 总数（管理接口展示用）。
+func StaticCandidateCount() int {
+	total := 0
+	for _, host := range TMDbHosts {
+		total += len(staticTMDbIPs[host])
+	}
+	return total
+}
+
+// Candidates 合并候选来源并去重：环境变量 > 落库名单 > 内置静态表 > DoH。
+//
+// DoH 失败不影响其他来源；静态表是主兜底，环境变量供运维手动钉死，
+// 落库名单（自动发现 / 管理接口选取）放在中间，既比静态表新鲜，又不会
+// 覆盖运维在环境变量里钉死的地址。
 func (p *IPPool) Candidates(ctx context.Context, host string) []net.IP {
 	host = normalizeHost(host)
 	var out []net.IP
 	out = append(out, envTMDbIPs()...)
+	out = append(out, p.appliedIPs()...)
 	out = append(out, cloneIPs(staticTMDbIPs[host])...)
 	if ips, err := p.resolver.Resolve(ctx, host); err == nil {
 		out = append(out, ips...)
 	}
 	return dedupeIPs(out)
+}
+
+// SetApplied 替换落库名单，并立刻让自证缓存与冷却状态失效。
+//
+// 管理接口写入或清空名单后必须调用它：拨号器下一次请求就会按新名单自证，
+// 而不是等 30 分钟的缓存自然过期。
+func (p *IPPool) SetApplied(ips []string) {
+	parsed := parseIPList(ips)
+
+	p.mu.Lock()
+	p.applied = parsed
+	p.verified = make(map[string][]verifiedIP)
+	p.cooldown = make(map[string]map[string]time.Time)
+	p.mu.Unlock()
+}
+
+// Applied 返回当前落库名单的字符串形式（状态展示 / 调试用）。
+func (p *IPPool) Applied() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, 0, len(p.applied))
+	for _, ip := range p.applied {
+		out = append(out, ip.String())
+	}
+	return out
+}
+
+// appliedIPs 复制一份落库名单，避免调用方改到池内数据。
+func (p *IPPool) appliedIPs() []net.IP {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return cloneIPs(p.applied)
+}
+
+// Probe 对单个 IP 做一次自证（TCP443 + TLS(SNI=host) + GET /3/configuration）。
+//
+// 管理接口用它验证手工选取的地址：只有真打得到 TMDb 的 IP 才允许落库。
+func (p *IPPool) Probe(ctx context.Context, host string, ip net.IP) error {
+	if ip == nil || ip.To4() == nil {
+		return errors.New("netx: 待自证的地址不是 IPv4")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	return p.probe(probeCtx, normalizeHost(host), ip.To4())
 }
 
 // Verified 返回该域名当前可用（自证通过且不在冷却期）的 IP，按最近成功排序。
@@ -234,14 +309,20 @@ func envTMDbIPs() []net.IP {
 	if raw == "" {
 		return nil
 	}
+	return parseIPList(strings.Split(raw, ","))
+}
+
+// parseIPList 把字符串列表转成去重后的 IPv4 候选；非法项跳过，
+// 允许带 [] 包裹（部分编排环境会把值写成 JSON 数组样式）。
+func parseIPList(values []string) []net.IP {
 	var out []net.IP
-	for _, part := range strings.Split(raw, ",") {
-		part = strings.Trim(strings.TrimSpace(part), "[]")
+	for _, raw := range values {
+		part := strings.Trim(strings.TrimSpace(raw), "[]")
 		if ip := net.ParseIP(part); ip != nil && ip.To4() != nil {
-			out = append(out, ip)
+			out = append(out, ip.To4())
 		}
 	}
-	return out
+	return dedupeIPs(out)
 }
 
 // probeTMDb 对单个候选 IP 做自证：TCP 443 + TLS(SNI=host) + GET /3/configuration。

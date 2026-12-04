@@ -12,6 +12,12 @@ package service
 //   - MEBOX_TMDB_DOH=0        关闭整套钉选，恢复系统解析
 //   - MEBOX_TMDB_DOH=<URL>    换 DoH 端点（必须带 ://，如 https://doh.pub/dns-query）
 //   - MEBOX_TMDB_IPS=a,b,c    手动钉候选 IP，优先级最高
+//   - MEBOX_TMDB_RANGES_URL=<URL>  换 CloudFront 网段清单（默认 AWS 官方）
+//   - MEBOX_TMDB_AUTOIPS=0    关闭 IP 自动发现与定期自维护
+//
+// 候选优先级：MEBOX_TMDB_IPS > 数据库 netx.tmdb_ips（自动发现 / 手动选取）>
+// 内置静态表 > DoH。落库名单由 internal/service/netx_admin.go 维护，写入后
+// 通过 netx.DefaultPool().SetApplied 立即生效——拨号器与服务层共用这个池。
 //
 // 优先级：secrets.tmdb_api_proxy（上游反代）> 本文件钉选 > 系统默认解析。
 // 反代配置非空时完全不动 Transport；api_configs 里的自定义 base_url 因为
@@ -87,7 +93,7 @@ func withTMDBDirectDial(base http.RoundTripper, log *zap.Logger) http.RoundTripp
 	if !ok {
 		return passthroughTransport{base: base}
 	}
-	dialer := netx.NewPinnedDialer(netx.TMDbHosts...)
+	dialer := netx.NewPinnedDialerWithPool(netx.DefaultPool(), netx.TMDbHosts...)
 	dialer.OnConnect = func(host string, ip net.IP) {
 		if log != nil {
 			log.Info("tmdb: 钉选直连命中，绕过 DNS 污染",

@@ -212,6 +212,8 @@ func (b *serviceContainerBuilder) initAccessAndStorageServices() {
 	b.c.PlayProfiles = NewPlayProfileService(b.log, b.repos)
 	b.c.Permissions = NewPermissionService(b.log, b.repos)
 	b.c.Database = NewDatabaseAdminService(b.cfg, b.log, b.repos, b.repos.DB)
+	// TMDb 落库 IP 名单的维护（自动发现 / 手动选取 / 定期自维护）。
+	b.c.NetxAdmin = NewNetxAdminService(b.cfg, b.log, b.repos)
 	b.c.Emby.SetRuntimeCache(b.c.Cache)
 	b.c.Emby.SetSubtitleService(b.c.Subtitle)
 	b.c.Emby.SetDiscovery(b.c.Discovery)

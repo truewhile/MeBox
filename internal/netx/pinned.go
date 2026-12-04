@@ -54,6 +54,18 @@ func NewPinnedDialer(hosts ...string) *PinnedDialer {
 	}
 }
 
+// NewPinnedDialerWithPool 用指定候选池构造拨号器。
+//
+// 生产环境应传 netx.DefaultPool()：管理接口写入的名单 + 自动发现的 IP 都在
+// 那个池里，只有共享实例才会「写完即生效」。
+func NewPinnedDialerWithPool(pool *IPPool, hosts ...string) *PinnedDialer {
+	d := NewPinnedDialer(hosts...)
+	if pool != nil {
+		d.pool = pool
+	}
+	return d
+}
+
 // DialContext 实现与 net.Dialer 相同的签名，可直接赋给 http.Transport.DialContext。
 //
 // 名单外地址或地址格式异常时原样透传；名单内地址先取自证通过的 IP（最近成功
