@@ -7,6 +7,7 @@
 //	EP02 / E02
 //	第2集         / 第02集
 //	[01]          / [001]（字幕组方括号集号，如 [UHA-WINGS][…][01][BDRIP]）
+//	番名 01       / 番名 11（标题 + 分隔符 + 集号，要求标题与所在文件夹对得上）
 //
 // The "1x02" pattern only matches when it is not embedded in a larger number,
 // so pixel dimensions such as 1920x1080 / 3840x2160 are never mistaken for
@@ -24,6 +25,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -58,6 +60,10 @@ var (
 	patCNSeason = regexp.MustCompile(`第\s*[0-9一二三四五六七八九十百零两]+\s*[季部]`)
 	// patResolutionDims 匹配 1920x1080 / 3840×2160 这类像素尺寸。
 	patResolutionDims = regexp.MustCompile(`(?i)(\d{3,4})\s*[x×]\s*(\d{3,4})`)
+	// patTrailingEpisode 匹配「番名 + 分隔符 + 集号」结尾的写法，如
+	// 「拔作岛 01」「某番 11」。番名与集号之间的分隔符可以是空格、点、下划线
+	// 或短横线；集号只认 1-3 位，避免 4 位年份（Movie 2014）被当成集号。
+	patTrailingEpisode = regexp.MustCompile(`^(.*?)[\s._\-·・]+(\d{1,3})$`)
 )
 
 // ParseEpisode tries to extract (season, episode) from an arbitrary filename.
@@ -117,6 +123,9 @@ func ParseEpisode(path string) (season, episode int) {
 		episode = mustAtoi(m[1])
 		return
 	}
+	if trailingSeason, trailingEpisode, ok := trailingEpisodeFromName(name, path); ok {
+		return trailingSeason, trailingEpisode
+	}
 	if parentSeason, found := seasonFromParents(path); found {
 		if m := patBareEpisode.FindStringSubmatch(strings.TrimSpace(name)); len(m) >= 2 {
 			season = parentSeason
@@ -125,6 +134,60 @@ func ParseEpisode(path string) (season, episode int) {
 		}
 	}
 	return 0, 0
+}
+
+// trailingEpisodeFromName 识别「番名 + 分隔符 + 集号」写法（拔作岛 01 / 某番 11）。
+//
+// 这种写法没有任何显式集号标记，误判代价高（电影名尾巴上的数字会被当成集号），
+// 因此设了三道守卫：
+//   - 集号至少两位（01-11 皆可，单独一位「Rocky 4」不算），排除片名序号；
+//   - 番名部分必须含字母，纯数字文件名（1917 / 300）不算；
+//   - 番名必须与所在文件夹同名；若文件位于 Season 02 / OVA 这类季文件夹下，
+//     则直接采用该文件夹的季号。
+func trailingEpisodeFromName(name, path string) (season, episode int, ok bool) {
+	m := patTrailingEpisode.FindStringSubmatch(name)
+	if len(m) != 3 {
+		return 0, 0, false
+	}
+	title := strings.TrimSpace(m[1])
+	digits := m[2]
+	if title == "" || !containsLetter(title) || len(digits) < 2 {
+		return 0, 0, false
+	}
+	episode = mustAtoi(digits)
+	if episode <= 0 {
+		return 0, 0, false
+	}
+	if parentSeason, found := seasonFromParents(path); found {
+		return parentSeason, episode, true
+	}
+	if normalizeNameKey(title) != normalizeNameKey(filepath.Base(filepath.Dir(path))) {
+		return 0, 0, false
+	}
+	return 1, episode, true
+}
+
+// containsLetter 报告 s 里是否至少有一个字母（含中日韩文字）。
+func containsLetter(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeNameKey 把番名/文件夹名归一成比较用的键：忽略大小写、空白和
+// 常见分隔符，让「拔作岛」「拔作岛.」和「拔作岛 01」的番名部分能对上。
+func normalizeNameKey(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsSpace(r) || strings.ContainsRune("._-·・", r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // ParseEpisodeParts 在 ParseEpisode 的基础上返回集号的小数部分：

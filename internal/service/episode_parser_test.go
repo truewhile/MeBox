@@ -43,6 +43,18 @@ func TestParseEpisode(t *testing.T) {
 		{"[UHA-WINGS][Peter Grill to Kenja no Jikan][12][BDRIP 1920x1080 HEVC-YUV420P10 FLAC].strm", 1, 12},
 		// 方括号里的年份/分辨率不是集号。
 		{"[Group][Show][2024][1080p].mkv", 0, 0},
+		// 「番名 01」写法：番名必须与所在文件夹对得上。
+		{"拔作岛/拔作岛 01.mp4.strm", 1, 1},
+		{"拔作岛/拔作岛 11.mp4.strm", 1, 11},
+		{"拔作岛/拔作岛 05 1080p.mkv", 0, 0},
+		{"动漫/某番/Season 02/某番 03.mkv", 2, 3},
+		// 片名里的序号 / 年份 / 分辨率不能被当成集号。
+		{"Movies/Rocky 4.mkv", 0, 0},
+		{"Movies/Ocean's 11.mkv", 0, 0},
+		{"Movies/1917.mkv", 0, 0},
+		{"Movies/Movie 2014.mkv", 0, 0},
+		{"Movies/Show 1080.mkv", 0, 0},
+		{"Movies/Star Wars Episode 4.mkv", 0, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.in, func(t *testing.T) {
