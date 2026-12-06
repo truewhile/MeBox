@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -120,6 +121,34 @@ func (r *PersonRepository) UpsertPerson(ctx context.Context, p *model.Person) (*
 		return nil, err
 	}
 	return stored, nil
+}
+
+// CreateLocalPerson 新建一行「还没有 TMDb id」的本地人员（NFO / Emby 灌进来的
+// 中文演员）。返回落库后的整行。
+//
+// tmdb_person_id 上建了唯一索引，而 0 是真实值、不参与「NULL 互不冲突」的豁免：
+// 用 model.Person{TMDBPersonID: 0} 直接 Create，第二行本地人员就会撞
+// UNIQUE constraint failed: persons.tmdb_person_id。所以这里走 map 写入、把该列
+// 显式置成 NULL——本地人员可以有很多行，等 TMDb 采集收养（AdoptPersonTMDBID）
+// 时再把真实 id 填回去。
+func (r *PersonRepository) CreateLocalPerson(ctx context.Context, name string) (*model.Person, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("person: name 必填")
+	}
+	id := uuid.NewString()
+	now := time.Now()
+	row := map[string]any{
+		"id":         id,
+		"name":       name,
+		"source":     model.PersonSourceLocal,
+		"created_at": now,
+		"updated_at": now,
+	}
+	if err := r.db.WithContext(ctx).Table("persons").Create(row).Error; err != nil {
+		return nil, fmt.Errorf("create local person: %w", err)
+	}
+	return r.GetPersonByID(ctx, id)
 }
 
 // AdoptPersonTMDBID 把一行本地人员（tmdb_person_id 为空或 0）认领到指定 TMDb id。
@@ -274,6 +303,83 @@ func (r *PersonRepository) PruneMediaPeople(ctx context.Context, mediaID string,
 		return fmt.Errorf("prune media people: %w", err)
 	}
 	return nil
+}
+
+// DeleteLocalMediaPeopleExcept 删除该媒体下「人员来源仍是 local、且幂等键不在
+// keep 里」的关系行，返回删除行数。
+//
+// 和 PruneMediaPeople 分开是必须的：PruneMediaPeople 按整媒体的 keep 集合物理删除，
+// TMDb 采集（SyncMediaCredits）与 NFO 采集（SyncLocalPeople）是两条独立的数据源，
+// 谁跑谁就会把对方的行清空。这里只碰 person.source = 'local' 的行——TMDb 写入的、
+// 以及已被 TMDb 收养（source 改成 tmdb）的行一律不动。
+func (r *PersonRepository) DeleteLocalMediaPeopleExcept(ctx context.Context, mediaID string, keep map[string]struct{}) (int64, error) {
+	mediaID = strings.TrimSpace(mediaID)
+	if mediaID == "" {
+		return 0, nil
+	}
+	type localRelation struct {
+		ID       string
+		PersonID string `gorm:"column:person_id"`
+		Kind     string
+		Job      string
+	}
+	rows := make([]localRelation, 0, 8)
+	err := r.db.WithContext(ctx).
+		Table("media_people AS mp").
+		Select("mp.id AS id, mp.person_id AS person_id, mp.kind AS kind, mp.job AS job").
+		Joins("JOIN persons AS p ON p.id = mp.person_id").
+		Where("mp.media_id = ? AND p.source = ?", mediaID, model.PersonSourceLocal).
+		Find(&rows).Error
+	if err != nil {
+		return 0, fmt.Errorf("list local media people: %w", err)
+	}
+	stale := make([]string, 0, len(rows))
+	for _, row := range rows {
+		key := (model.MediaPerson{PersonID: row.PersonID, Kind: row.Kind, Job: row.Job}).Key()
+		if _, ok := keep[key]; ok {
+			continue
+		}
+		stale = append(stale, row.ID)
+	}
+	if len(stale) == 0 {
+		return 0, nil
+	}
+	result := r.db.WithContext(ctx).Where("id IN ?", stale).Delete(&model.MediaPerson{})
+	if result.Error != nil {
+		return 0, fmt.Errorf("delete local media people: %w", result.Error)
+	}
+	return result.RowsAffected, nil
+}
+
+// ListMediaIDsWithoutLocalPeople 返回「没有任何 person.source='local' 关系」的
+// 可用媒体 id，按 updated_at 倒序取 limit 条。
+//
+// 给扫描收尾的补采用：老库在这条通道上线之前就扫完了，文件没变、扫描会整条
+// 跳过，于是 NFO 里的演员永远进不了人员库。这个查询只挑「一个本地人员关系都
+// 没有」的媒体，补过的行因为已经有 source='local' 的关系自然落选，所以同一部
+// 片不会被重复补。
+//
+// 刻意不 JOIN media_people 再 GROUP BY：NOT EXISTS 走 media_people(media_id)
+// 索引逐行探测，比先聚合再关联省内存；只取 id 是因为调用方还要自己读 NFO。
+func (r *PersonRepository) ListMediaIDsWithoutLocalPeople(ctx context.Context, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	ids := make([]string, 0, limit)
+	err := r.db.WithContext(ctx).Model(&model.Media{}).
+		Where("availability_state = ?", "available").
+		Where(`NOT EXISTS (
+			SELECT 1 FROM media_people AS mp
+			JOIN persons AS p ON p.id = mp.person_id
+			WHERE mp.media_id = media.id AND p.source = ?
+		)`, model.PersonSourceLocal).
+		Order("updated_at DESC").
+		Limit(limit).
+		Pluck("id", &ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("list media without local people: %w", err)
+	}
+	return ids, nil
 }
 
 // PersonCredit 是「人员 → 作品」的读模型，供人员详情页的作品表使用。

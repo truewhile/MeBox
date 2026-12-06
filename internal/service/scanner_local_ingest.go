@@ -61,7 +61,7 @@ func (s *ScannerService) ingestFile(ctx context.Context, lib *model.Library, roo
 		media:      media,
 		isNewMedia: isNewMedia,
 		writeBatch: writeBatch,
-		after:      s.localProbeAfter(path, ext),
+		after:      s.localIngestAfter(ctx, media, ext, localMeta),
 		res:        res,
 	})
 }
@@ -226,6 +226,27 @@ func (s *ScannerService) localProbeAfter(path, ext string) func() {
 	}
 	return func() {
 		s.queueLocalMediaProbe(path)
+	}
+}
+
+// localIngestAfter 汇总「媒体行落库成功后」的附加动作：原有的 ffprobe 排队，
+// 外加把 NFO 的 <actor> 异步灌进 persons / media_people。
+//
+// 挂在 after 回调里而不是 ingestFile 末尾：批量写入路径要等 Flush 才真正落库，
+// after 是唯一能保证「行已经写进去、且每条只触发一次」的挂点。media 指针在
+// 闭包里延后读取——批量新建路径上落库那一刻 ID 才回填；即便它仍为空，
+// scheduleLocalPeopleSync 也会退回按 path 查 id。
+func (s *ScannerService) localIngestAfter(ctx context.Context, media *model.Media, ext string, localMeta *LocalMetadata) func() {
+	probe := s.localProbeAfter(media.Path, ext)
+	if s.scraper == nil || localMeta == nil || len(localMeta.Actors) == 0 {
+		return probe
+	}
+	actors := localMeta.Actors
+	return func() {
+		if probe != nil {
+			probe()
+		}
+		s.scraper.scheduleLocalPeopleSync(ctx, media.ID, media.Path, actors)
 	}
 }
 

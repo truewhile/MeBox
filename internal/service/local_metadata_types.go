@@ -31,6 +31,10 @@ type LocalMetadata struct {
 	HasNFO       bool
 	HasArtwork   bool
 	PathHint     bool
+	// Actors 是 NFO <actor> 的原样列表，只供扫描入库时写 persons / media_people
+	// 使用；它不参与任何元数据下发（本结构体本身没有 json tag），也不参与
+	// 「元数据是否需要刷新」的判定——演职员只走人员库这一条路。
+	Actors []nfoActor
 }
 
 type nfoUniqueID struct {
