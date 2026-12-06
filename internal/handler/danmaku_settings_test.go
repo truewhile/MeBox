@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -252,5 +253,37 @@ func TestUpdateDanmakuSettingsRejectsInvalidSource(t *testing.T) {
 	}
 	if user.DanmakuSource != "" {
 		t.Fatalf("invalid source was persisted: %q", user.DanmakuSource)
+	}
+}
+
+// 弹幕三个接口都掺了当前用户的实时状态（开关、渲染参数、音量）。
+// 必须显式声明不可缓存：否则客户端/中间层会把「弹幕已关闭」这一版响应缓存
+// 下来，用户关掉弹幕后再打开时重拉又会命中旧响应，开关被立刻翻回关闭。
+func TestDanmakuEndpointsAreNotCacheable(t *testing.T) {
+	svc := newDanmakuSettingsService(t)
+
+	cases := []struct {
+		name    string
+		handler gin.HandlerFunc
+		method  string
+		path    string
+		body    string
+	}{
+		{"fetch", getDanmakuHandler(svc), http.MethodGet, "/danmaku/missing-media", ""},
+		{"config", getDanmakuConfigHandler(svc), http.MethodGet, "/danmaku/config", ""},
+		{"settings", updateDanmakuSettingsHandler(svc), http.MethodPut, "/danmaku/settings",
+			`{"enabled":true}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w := newDanmakuSettingsContext(t, svc, tc.method, tc.path, tc.body, "user-1")
+			tc.handler(c)
+			if got := w.Header().Get("Cache-Control"); !strings.Contains(got, "no-store") {
+				t.Fatalf("Cache-Control = %q, want no-store", got)
+			}
+			if got := w.Header().Get("Pragma"); got != "no-cache" {
+				t.Fatalf("Pragma = %q, want no-cache", got)
+			}
+		})
 	}
 }

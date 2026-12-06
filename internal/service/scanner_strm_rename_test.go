@@ -175,7 +175,7 @@ func TestIngestPathAdoptsSoftDeletedSTRMRenameTombstone(t *testing.T) {
 	}
 }
 
-func TestRemovePathRetainsTrueDeletionWithoutAlias(t *testing.T) {
+func TestRemovePathHardDeletesVanishedSTRM(t *testing.T) {
 	sc, repos := newScannerTestEnv(t)
 	root := t.TempDir()
 	lib := model.Library{Name: "Anime", Path: root, Type: "anime", Enabled: true}
@@ -193,19 +193,14 @@ func TestRemovePathRetainsTrueDeletionWithoutAlias(t *testing.T) {
 	if removed, err := sc.RemovePath(t.Context(), path); err != nil || removed != 1 {
 		t.Fatalf("RemovePath() removed=%d err=%v, want 1", removed, err)
 	}
+	// STRM 只是网盘指针：指针消失即媒体已移除，不允许留下「文件失联」的
+	// 幽灵行占着海报墙。
 	var count int64
 	if err := repos.DB.Unscoped().Model(&model.Media{}).Where("path = ?", path).Count(&count).Error; err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 {
-		t.Fatalf("missing media count = %d, want metadata retained", count)
-	}
-	var media model.Media
-	if err := repos.DB.Where("path = ?", path).First(&media).Error; err != nil {
-		t.Fatal(err)
-	}
-	if media.AvailabilityState != "missing" || media.MissingSince == nil {
-		t.Fatalf("true deletion did not record missing state: %#v", media)
+	if count != 0 {
+		t.Fatalf("strm media count = %d, want 0 (hard deleted)", count)
 	}
 }
 

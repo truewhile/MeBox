@@ -13,8 +13,38 @@ import (
 	"github.com/truewhile/MeBox/internal/model"
 )
 
-// RemovePath 将确认不存在的媒体标记为失联；只有可确认的 STRM 扩展名改名
-// 才保留软删除墓碑，供后续 ingest 继承元数据。
+// vanishedMediaAction 是一条「磁盘上已确认不存在」的媒体行该怎么处置。
+//
+// 判定只依赖两个事实：这条行是不是 .strm 指针，以及它是不是一次改名
+// （同名的另一种 keep_ext 形式仍在磁盘上）。
+type vanishedMediaAction int
+
+const (
+	// vanishedKeepMissing：本地实体文件（.mkv/.mp4…）消失。可能是挂载没挂上、
+	// 硬盘临时离线，保留记录并标记失联，等文件回来时能原样恢复 ID 与元数据。
+	vanishedKeepMissing vanishedMediaAction = iota
+	// vanishedSoftDelete：STRM 改名（foo.strm <-> foo.mkv.strm）。落一条软删除
+	// 墓碑，让后续 ingest 能继承 ID 与已刮削元数据（fsnotify 可能先送 Remove）。
+	vanishedSoftDelete
+	// vanishedHardDelete：STRM 指针消失且没有改名兄弟文件。STRM 只是网盘文件的
+	// 代指，指针被删即这部媒体已从库中移除，硬删除，不留幽灵条目。
+	vanishedHardDelete
+)
+
+func vanishedActionForPath(path string, exactMatch bool) vanishedMediaAction {
+	if exactMatch && liveSTRMPathAlias(path) {
+		return vanishedSoftDelete
+	}
+	if isSTRMMediaPath(path) {
+		return vanishedHardDelete
+	}
+	return vanishedKeepMissing
+}
+
+// RemovePath 处理从磁盘上确认消失的路径。
+//
+// 处置分三种，见 vanishedMediaAction：STRM 改名落墓碑、STRM 指针消失直接硬删、
+// 本地实体文件消失仅标记失联。目录整体消失时，子树下的每一行按同一规则分别判定。
 func (s *ScannerService) RemovePath(ctx context.Context, path string) (int64, error) {
 	if _, err := os.Stat(path); err == nil {
 		return 0, nil // still exists; nothing to remove
@@ -39,21 +69,21 @@ func (s *ScannerService) RemovePath(ctx context.Context, path string) (int64, er
 	}
 	softIDs := make([]string, 0, len(rows))
 	missingIDs := make([]string, 0, len(rows))
+	hardIDs := make([]string, 0, len(rows))
 	for _, row := range rows {
 		// LIKE 里的 % _ 是通配符（候选集只会偏大），用 Go 前缀精确过滤，
 		// 避免对含 % / _ 的路径误删。
 		if row.Path != path && !strings.HasPrefix(filepath.Clean(row.Path), prefix) {
 			continue
 		}
-		// A vanished STRM with a live sibling (foo.strm <-> foo.mkv.strm)
-		// is a rename. Keep a soft-deleted tombstone so the later ingest can
-		// adopt its ID and scraped metadata even if fsnotify delivers the
-		// remove event before the create event.
-		if row.Path == path && liveSTRMPathAlias(path) {
+		switch vanishedActionForPath(row.Path, row.Path == path) {
+		case vanishedSoftDelete:
 			softIDs = append(softIDs, row.ID)
-			continue
+		case vanishedHardDelete:
+			hardIDs = append(hardIDs, row.ID)
+		default:
+			missingIDs = append(missingIDs, row.ID)
 		}
-		missingIDs = append(missingIDs, row.ID)
 	}
 	var removed int64
 	if len(softIDs) > 0 {
@@ -64,6 +94,13 @@ func (s *ScannerService) RemovePath(ctx context.Context, path string) (int64, er
 			return removed, res.Error
 		}
 		removed += res.RowsAffected
+	}
+	if len(hardIDs) > 0 {
+		count, err := s.deleteMediaByIDs(ctx, hardIDs, true)
+		if err != nil {
+			return removed, err
+		}
+		removed += count
 	}
 	if len(missingIDs) > 0 {
 		count, err := s.markMediaMissingByIDs(ctx, missingIDs)
@@ -95,13 +132,17 @@ func (s *ScannerService) purgeExpiredSTRMTombstones(ctx context.Context) {
 	}
 }
 
+// vanishedRow 是全量扫描收尾阶段需要的两个字段：判定规则只看路径，
+// 删除只需要 ID。
+type vanishedRow struct {
+	ID   string
+	Path string
+}
+
 func (s *ScannerService) pruneMissingMedia(ctx context.Context, libraryID string, seen map[string]struct{}) (int64, error) {
 	// 只取 id/path，并把删除按批提交：此前整表载入完整 Media 结构体、
 	// 每行一条 DELETE，大库 prune 既费内存又长期占用写锁。
-	var rows []struct {
-		ID   string
-		Path string
-	}
+	var rows []vanishedRow
 	if err := s.repo.DB.WithContext(ctx).
 		Model(&model.Media{}).
 		Select("id, path").
@@ -109,22 +150,7 @@ func (s *ScannerService) pruneMissingMedia(ctx context.Context, libraryID string
 		Find(&rows).Error; err != nil {
 		return 0, err
 	}
-	stale := make([]string, 0)
-	for _, row := range rows {
-		if row.Path == "" {
-			continue
-		}
-		if _, ok := seen[filepath.Clean(row.Path)]; ok {
-			continue
-		}
-		if _, err := os.Stat(row.Path); err == nil {
-			continue
-		} else if !os.IsNotExist(err) {
-			continue
-		}
-		stale = append(stale, row.ID)
-	}
-	return s.markMediaMissingByIDs(ctx, stale)
+	return s.pruneVanishedRows(ctx, rows, seen)
 }
 
 func (s *ScannerService) pruneMissingMediaForRoot(ctx context.Context, libraryID, rootID, rootPath string, seen map[string]struct{}) (int64, error) {
@@ -143,25 +169,103 @@ func (s *ScannerService) pruneMissingMediaForRoot(ctx context.Context, libraryID
 	if err := q.Find(&rows).Error; err != nil {
 		return 0, err
 	}
-	stale := make([]string, 0)
+	filtered := make([]vanishedRow, 0, len(rows))
+	for _, row := range rows {
+		// 归属未知的历史行只能按路径前缀认领，避免把别的根的媒体算到这次扫描里。
+		if row.LibraryRootID == "" && !pathBelongsToRoot(row.Path, rootPath) {
+			continue
+		}
+		filtered = append(filtered, vanishedRow{ID: row.ID, Path: row.Path})
+	}
+	return s.pruneVanishedRows(ctx, filtered, seen)
+}
+
+// 保护性判断：整轮扫描一个视频都没见到，但库里还留着足够多的行。
+//
+// STRM 判定「文件不存在」只依赖 os.Stat，而 Docker 的 bind mount 掉线时
+// 容器内的 /media 会退化成一个空目录——根路径 stat 成功、walk 一个文件都
+// 走不到，看起来和「用户把库里所有 STRM 都删了」完全一样。硬删除不可逆，
+// 所以遇到「空根」就整轮跳过收尾，等挂载恢复后下一轮扫描自然会收尾。
+//
+// 小库（少于 vanishGuardMinBulkCount 行）不启用这条保护：只放了两部片子的
+// 库被清空很可能是用户自己删的，拦下来反而像扫描失灵，且误删代价有限。
+//
+// 用户确实删空整个库时也走跳过路径：跳过收尾不等于删不掉，页面上的删除按钮
+// 仍然是直接硬删除；这里只保证不因为一次读盘异常而把整库记录抹掉。
+const vanishGuardMinBulkCount = 20
+
+func shouldSkipVanishedPrune(totalRows int, seen map[string]struct{}) (bool, string) {
+	if len(seen) > 0 || totalRows < vanishGuardMinBulkCount {
+		return false, ""
+	}
+	return true, "scan walked no video files but the library still has rows; treating the root as offline"
+}
+
+// pruneVanishedRows 对全量扫描发现「本次没走到」的行做统一收尾。
+//
+// 判定口径与 watcher 的 RemovePath 一致：磁盘上已经不存在的 .strm 指针直接
+// 硬删除（否则每轮扫描都只会把同一批幽灵行重新标成 missing），本地实体文件
+// 仍只标记失联，等挂载/硬盘恢复。
+//
+// seen 是本轮实际走过的路径集合：命中即说明文件还在，省掉一次 stat；
+// 传 nil（没有这层信息时）则退回逐个 stat 判定。
+//
+// 注意调用顺序：根路径不可达时 scanLibrary 会直接跳过该根、根本不进这里，
+// 所以「整条挂载掉线」不会走到硬删除；能到这里只能说明根本身可读，只是这些
+// 具体的 STRM 指针不在了。
+func (s *ScannerService) pruneVanishedRows(ctx context.Context, rows []vanishedRow, seen map[string]struct{}) (int64, error) {
+	if skip, reason := shouldSkipVanishedPrune(len(rows), seen); skip {
+		if s.log != nil {
+			s.log.Warn("skip vanished media prune", zap.String("reason", reason),
+				zap.Int("candidates", len(rows)))
+		}
+		return 0, nil
+	}
+	stale := make([]string, 0, len(rows))
+	hard := make([]string, 0, len(rows))
 	for _, row := range rows {
 		if row.Path == "" {
 			continue
 		}
-		if row.LibraryRootID == "" && !pathBelongsToRoot(row.Path, rootPath) {
-			continue
-		}
+		// 本轮 walk 走过这条路径 -> 文件仍然存在。
 		if _, ok := seen[filepath.Clean(row.Path)]; ok {
 			continue
 		}
+		// 没走过再 stat 复核一次：按根扫描时，见到的集合只覆盖当前根，
+		// 不代表别的根下的媒体真的消失了。
 		if _, err := os.Stat(row.Path); err == nil {
 			continue
 		} else if !os.IsNotExist(err) {
+			// 权限/IO/挂载错误不能当作「文件已删除」的证据。
 			continue
 		}
-		stale = append(stale, row.ID)
+		switch vanishedActionForPath(row.Path, true) {
+		case vanishedHardDelete:
+			hard = append(hard, row.ID)
+		default:
+			// 改名墓碑与本地实体文件都走「标记失联」：扫描侧不做软删除，
+			// 旧路径的行留给 ingest 的别名迁移去接管，迁不走时也只是失联，
+			// 不会像硬删那样丢掉已刮削的元数据。
+			stale = append(stale, row.ID)
+		}
 	}
-	return s.markMediaMissingByIDs(ctx, stale)
+	removed, err := s.markMediaMissingByIDs(ctx, stale)
+	if err != nil {
+		return removed, err
+	}
+	if len(hard) > 0 {
+		count, err := s.deleteMediaByIDs(ctx, hard, true)
+		if err != nil {
+			return removed, err
+		}
+		removed += count
+		if s.log != nil {
+			s.log.Info("pruned vanished media rows",
+				zap.Int("strm_deleted", len(hard)),
+				zap.Int("marked_missing", len(stale)))
+		}
+	}
+	return removed, nil
 }
 
 func (s *ScannerService) markMediaMissingByIDs(ctx context.Context, ids []string) (int64, error) {
@@ -201,6 +305,10 @@ func pathBelongsToRoot(pathValue, rootPath string) bool {
 
 // deleteMediaByIDs removes media rows in fixed-size batches so each write
 // transaction stays short and the global write gate is released frequently.
+//
+// hard=true 时顺带清掉指向这些行的附属数据（播放历史、收藏、播放列表项、
+// 探测结果、片头片尾片段、刮削任务）。否则硬删除只清 media 表，海报墙干净了
+// 却会留下一批引用不存在媒体的孤儿行——「继续观看」里点进去 404 就是这么来的。
 func (s *ScannerService) deleteMediaByIDs(ctx context.Context, ids []string, hard bool) (int64, error) {
 	const batch = 500
 	var removed int64
@@ -218,8 +326,23 @@ func (s *ScannerService) deleteMediaByIDs(ctx context.Context, ids []string, har
 			return removed, res.Error
 		}
 		removed += res.RowsAffected
+		if hard {
+			purgeMediaDependents(ctx, s.repo.DB, s.log, ids[i:end])
+		}
+	}
+	if removed > 0 {
+		s.invalidateMediaCache(ctx)
 	}
 	return removed, nil
+}
+
+// isSTRMMediaPath 判断一行媒体是否由 .strm 指针文件代表。
+//
+// 只认扩展名，不看内容：STRM 行的本质是「指向网盘的链接」，链接文件消失
+// 就意味着媒体本身已经不在库里；而 .mkv/.mp4 这类本地实体文件消失，仍可能
+// 是挂载没挂上或硬盘临时离线，必须保留记录等它回来。
+func isSTRMMediaPath(path string) bool {
+	return strings.EqualFold(filepath.Ext(strings.TrimSpace(path)), ".strm")
 }
 
 func (s *ScannerService) pruneMissingCloudMedia(ctx context.Context, libraryID string, seen map[string]struct{}) (int64, error) {

@@ -15,6 +15,10 @@ import (
 // DeleteMedia removes a media row from the library index.
 // When deleteFiles is true and the path is a local filesystem file, the media
 // file and its sidecar NFO are also removed. cloud:// paths are never touched on disk.
+//
+// 删除是硬删除，并连带清掉播放历史、收藏、播放列表项、探测结果等附属行：
+// 只删 media 表会留下一批引用不存在媒体的孤儿数据（「继续观看」点进去 404、
+// 收藏页出现空卡片）。
 func (s *MediaService) DeleteMedia(ctx context.Context, id string, deleteFiles bool) error {
 	var media model.Media
 	err := s.repo.DB.WithContext(ctx).Where("id = ?", id).First(&media).Error
@@ -33,6 +37,7 @@ func (s *MediaService) DeleteMedia(ctx context.Context, id string, deleteFiles b
 
 	err = s.repo.DB.WithContext(ctx).Unscoped().Where("id = ?", id).Delete(&model.Media{}).Error
 	if err == nil {
+		purgeMediaDependents(ctx, s.repo.DB, s.log, []string{id})
 		s.invalidateMediaCache(ctx)
 	}
 	return err
