@@ -79,6 +79,7 @@ type Container struct {
 	Reader           *reader.ReaderService
 	Database         *DatabaseAdminService
 	FFTools          *FFmpegToolsService
+	NetxAdmin        *NetxAdminService
 
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
@@ -145,6 +146,11 @@ func (c *Container) Boot() {
 	// 每天触发一次评估；规则里的窗口可随机，不固定。
 	if c.Device != nil {
 		helper.Go(c.Log, "service.inactivitySweeper", func() { c.runInactivitySweeper(c.stopCtx) })
+	}
+
+	// TMDb 落库 IP 名单：载入已有名单 + 过期则后台补扫，之后每 24h 维护一次。
+	if c.NetxAdmin != nil {
+		c.NetxAdmin.Start(c.stopCtx)
 	}
 }
 
