@@ -88,6 +88,10 @@ type EmbyService struct {
 	personImageMu sync.RWMutex
 	personImages  map[string]string
 
+	// personQuery 读 persons / media_people 两张表（可为 nil：未注入时退回
+	// TMDb / NFO 的实时解析）。
+	personQuery *PersonQueryService
+
 	// discovery 提供 NextUp / Similar / Genres 的候选集。它只选候选，
 	// DTO 形状仍由本服务统一产出，避免同一部剧在不同接口上长得不一样。
 	discovery *MediaDiscoveryService

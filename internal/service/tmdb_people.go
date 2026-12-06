@@ -18,32 +18,48 @@ const (
 
 var tmdbProfilePathRE = regexp.MustCompile(`^/[A-Za-z0-9._-]+$`)
 
-type tmdbCreditCast struct {
+type TMDbCreditCast struct {
 	ID          int    `json:"id"`
 	Name        string `json:"name"`
 	Character   string `json:"character"`
 	ProfilePath string `json:"profile_path"`
 	Order       int    `json:"order"`
-	Roles       []struct {
+
+	// 采集人员结构化数据时用到的字段；GetPeople 不读，保留在同一结构体
+	// 里避免再定义一份几乎一样的响应类型。
+	Popularity         float64 `json:"popularity"`
+	KnownForDepartment string  `json:"known_for_department"`
+	Gender             int     `json:"gender"`
+
+	Roles []struct {
 		Character string `json:"character"`
 	} `json:"roles"`
 }
 
-type tmdbCreditCrew struct {
+type TMDbCreditCrew struct {
 	ID          int    `json:"id"`
 	Name        string `json:"name"`
 	Job         string `json:"job"`
 	Department  string `json:"department"`
 	ProfilePath string `json:"profile_path"`
-	Jobs        []struct {
+
+	Popularity         float64 `json:"popularity"`
+	KnownForDepartment string  `json:"known_for_department"`
+	Gender             int     `json:"gender"`
+
+	Jobs []struct {
 		Job string `json:"job"`
 	} `json:"jobs"`
 }
 
-type tmdbCreditsResponse struct {
-	Cast []tmdbCreditCast `json:"cast"`
-	Crew []tmdbCreditCrew `json:"crew"`
+type TMDbCredits struct {
+	Cast []TMDbCreditCast `json:"cast"`
+	Crew []TMDbCreditCrew `json:"crew"`
 }
+
+// Empty 报告这份演职员表是否没有任何可落库的条目。
+// media/tv 详情里 credits 与 aggregate_credits 可能同时出现，也可能都为空。
+func (c TMDbCredits) Empty() bool { return len(c.Cast) == 0 && len(c.Crew) == 0 }
 
 // GetPeople fetches cast/crew for a movie or series from TMDb. Nothing is
 // persisted; callers should keep the returned entries in a short-lived cache.
@@ -63,7 +79,7 @@ func (t *TMDbProvider) GetPeople(ctx context.Context, tmdbID int, mediaType stri
 	q := url.Values{}
 	q.Set("api_key", apiKey)
 	q.Set("language", "zh-CN")
-	var out tmdbCreditsResponse
+	var out TMDbCredits
 	if err := t.getJSON(ctx, t.resolveBaseURL(ctx)+endpoint+"?"+q.Encode(), &out); err != nil {
 		return nil, err
 	}

@@ -4,13 +4,20 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"go.uber.org/zap"
 )
 
 // GetDetails fetches extended metadata for a TMDb ID.
-// It calls /movie/{id} or /tv/{id} with append_to_response=genres
-// and extracts languages, production countries, and genres.
+//
+// 一次请求同时取三类附加数据：
+//   - append_to_response=genres   语言 / 国家 / 类型
+//   - append_to_response=credits  演职员（movie 的主来源）
+//   - append_to_response=aggregate_credits 剧集汇总演职员（tv 的主来源，
+//     角色在 roles[]、职务在 jobs[] 里）
+//
+// 人员采集（PersonSyncService）复用同一个返回值，避免为同一部片发两次请求。
 // mediaType should be "movie" or "tv".
 func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType string) (*TMDbDetails, error) {
 	apiKey := t.resolveAPIKey(ctx)
@@ -27,7 +34,7 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 	q := url.Values{}
 	q.Set("api_key", apiKey)
 	q.Set("language", "zh-CN")
-	q.Set("append_to_response", "genres")
+	q.Set("append_to_response", "genres,credits,aggregate_credits")
 	u := base + path + "?" + q.Encode()
 
 	// Response structs for /movie/{id} and /tv/{id}
@@ -42,20 +49,25 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 		SpokenLanguages []struct {
 			Iso639_1 string `json:"iso_639_1"`
 		} `json:"spoken_languages"`
-		Genres []genre `json:"genres"`
+		Genres           []genre     `json:"genres"`
+		Credits          TMDbCredits `json:"credits"`
+		AggregateCredits TMDbCredits `json:"aggregate_credits"`
 	}
 	type tvResult struct {
 		OriginCountry   []string `json:"origin_country"`
 		SpokenLanguages []struct {
 			Iso639_1 string `json:"iso_639_1"`
 		} `json:"spoken_languages"`
-		Genres []genre `json:"genres"`
+		Genres           []genre     `json:"genres"`
+		Credits          TMDbCredits `json:"credits"`
+		AggregateCredits TMDbCredits `json:"aggregate_credits"`
 	}
 
 	var (
 		languages []string
 		countries []string
 		genres    []string
+		credits   *TMDbCredits
 	)
 
 	if mediaType == "tv" {
@@ -73,6 +85,7 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 		for _, g := range r.Genres {
 			genres = append(genres, g.Name)
 		}
+		credits = preferAggregateCredits(r.Credits, r.AggregateCredits)
 	} else {
 		var r movieResult
 		if err := t.getJSON(ctx, u, &r); err != nil {
@@ -94,6 +107,7 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 		for _, g := range r.Genres {
 			genres = append(genres, g.Name)
 		}
+		credits = preferAggregateCredits(r.Credits, r.AggregateCredits)
 	}
 
 	// Deduplicate
@@ -113,5 +127,30 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 		Languages: languages,
 		Countries: countries,
 		Genres:    genres,
+		Credits:   credits,
 	}, nil
+}
+
+// preferAggregateCredits 选择要落库的演职员表。
+//
+// tv 的 aggregate_credits 覆盖整部剧（含全部季），比单季 credits 完整，优先用；
+// movie 没有 aggregate_credits，返回的 credits 就是唯一来源。两者都空时返回 nil，
+// 让调用方区分「没有数据」和「有数据但全被过滤」。
+func preferAggregateCredits(credits, aggregate TMDbCredits) *TMDbCredits {
+	if !aggregate.Empty() {
+		return &aggregate
+	}
+	if !credits.Empty() {
+		return &credits
+	}
+	return nil
+}
+
+// hasTMDbKey 报告当前是否有可用的 TMDb key（config 或数据库）。
+// 采集层用它决定是否跳过请求：没配 key 是正常部署状态，不该报错。
+func (t *TMDbProvider) hasTMDbKey(ctx context.Context) bool {
+	if t == nil || t.cfg == nil {
+		return false
+	}
+	return strings.TrimSpace(t.resolveAPIKey(ctx)) != ""
 }

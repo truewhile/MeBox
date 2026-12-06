@@ -90,6 +90,12 @@ func (e *EmbyService) PersonImageURL(ctx context.Context, idOrName, imageType, t
 	if idOrName == "" || e == nil {
 		return "", nil
 	}
+	// 采集落库的人员优先：头像地址直接来自 persons.profile_url，不需要再按
+	// id 反查 TMDb。名称与 id 都可能出现在路径里，PersonPrimaryImageURL 两段
+	// 都试过，未命中返回空串，继续走下面的旧解析。
+	if raw := e.PersonPrimaryImageURL(ctx, idOrName); raw != "" {
+		return raw, nil
+	}
 	if IsEmbyRemoteID(idOrName) {
 		return e.ImageURL(ctx, idOrName, imageType)
 	}

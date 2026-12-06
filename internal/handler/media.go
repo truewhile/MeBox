@@ -652,6 +652,12 @@ func getMediaHandler(svc *service.Container) gin.HandlerFunc {
 			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 			return
 		}
+		// 演职员是可选的展示增强：查库失败只让 people 缺席，详情本身照常返回。
+		if svc.PersonQuery != nil {
+			if people, perr := svc.PersonQuery.PeopleForMedia(ctx, m.ID); perr == nil {
+				m.People = people
+			}
+		}
 		c.JSON(http.StatusOK, m)
 	}
 }

@@ -35,7 +35,14 @@ func (o *OrganizerService) updateReclassifiedMediaRow(ctx context.Context, oldPa
 		updates["episode_num"] = req.Episode
 	}
 	applyReclassifyMatchUpdates(updates, req.MetadataMatch)
-	return o.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("path = ?", oldPath).Updates(updates).Error
+	if err := o.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("path = ?", oldPath).Updates(updates).Error; err != nil {
+		return err
+	}
+	// 目录重识别改了 path 与 tm_db_id：按新路径找回行，人员还空着就补采一次。
+	if match := req.MetadataMatch; match != nil && match.TMDbID > 0 {
+		o.schedulePersonSyncForReclassifiedPath(ctx, newPath)
+	}
+	return nil
 }
 
 func applyReclassifyMatchUpdates(updates map[string]any, match *Match) {
