@@ -80,6 +80,7 @@ type Container struct {
 	Database         *DatabaseAdminService
 	FFTools          *FFmpegToolsService
 	NetxAdmin        *NetxAdminService
+	CloudOrganize    *cloudOrganizeService
 
 	stopCtx    context.Context
 	stopCancel context.CancelFunc

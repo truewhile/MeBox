@@ -74,5 +74,6 @@ func AllModels() []interface{} {
 		&ReaderBookGroups{},
 		&Person{},
 		&MediaPerson{},
+		&CloudOrganizeHistory{},
 	}
 }
