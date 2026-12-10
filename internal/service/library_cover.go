@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"io"
 	"os"
@@ -456,14 +457,14 @@ func composeLibraryCover(images [][]byte, width, height int) ([]byte, error) {
 	if width <= 0 || height <= 0 {
 		return nil, errors.New("invalid cover size")
 	}
-	decoded := selectCoverPanels(images, width, height)
-	if len(decoded) == 0 {
+	panels := selectCoverPanels(images, width, height)
+	if len(panels) == 0 {
 		return nil, errors.New("no decodable cover images")
 	}
 	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
-	cells := libraryCoverCells(len(decoded), width, height)
+	cells := libraryCoverCells(len(panels), width, height)
 	for i, cell := range cells {
-		drawCoverCell(canvas, cell, decoded[i], len(cells) == 1)
+		drawCoverCell(canvas, cell, panels[i], len(cells) == 1)
 	}
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: libraryCoverQuality}); err != nil {
@@ -498,40 +499,42 @@ func localPosterAspect(raw string) (float64, bool) {
 	return float64(cfg.Width) / float64(cfg.Height), true
 }
 
+// coverPanel 是一张入画的海报，以及去掉黑边后的有效区域。
+type coverPanel struct {
+	img  image.Image
+	rect image.Rectangle
+}
+
 // selectCoverPanels 挑出真正入画的海报。
 //
-// 明显比竖栏宽的海报（横版 16:9、4:3 之类）不纳入封面：塞进 3:5 的竖栏只能裁成
-// 一条窄缝，就是「封面拼错了」的观感。候选里一张合格的都没有时，才回退用横版
-// （由 drawCoverCell 走「整张缩进 + 模糊底」），保证库里总有封面。
-func selectCoverPanels(images [][]byte, width, height int) []image.Image {
+// 判断的是「去掉黑边之后」的宽高比：手机截图/录屏常常是竖版文件里嵌一段横版
+// 视频，四周（或上下）是纯黑；这类按文件比例看是竖版，实际内容却是横的，必须
+// 先裁掉黑边再算，否则仍会进封面、露出一条带黑边的横图。
+// 候选里一张合格的都没有时，才回退用宽图（由 drawCoverCell 走「整张缩进 +
+// 模糊底」），保证库里总有封面。
+func selectCoverPanels(images [][]byte, width, height int) []coverPanel {
 	if len(images) == 0 {
 		return nil
 	}
 	columnAspect := float64(width) / float64(libraryCoverSourceLimit) / float64(height)
 	limitAspect := columnAspect * libraryCoverWideSourceRatio
-	panels := make([]image.Image, 0, libraryCoverSourceLimit)
-	fallback := make([]image.Image, 0, libraryCoverSourceLimit)
+	panels := make([]coverPanel, 0, libraryCoverSourceLimit)
+	fallback := make([]coverPanel, 0, libraryCoverSourceLimit)
 	for _, data := range images {
-		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-			continue
-		}
-		if cfg.Width*cfg.Height > imageResizeMaxSourcePixels {
-			continue
-		}
-		if float64(cfg.Width)/float64(cfg.Height) > limitAspect {
-			if len(fallback) < libraryCoverSourceLimit {
-				if img, ok := decodeCoverImage(data); ok {
-					fallback = append(fallback, img)
-				}
-			}
-			continue
-		}
 		img, ok := decodeCoverImage(data)
 		if !ok {
 			continue
 		}
-		panels = append(panels, img)
+		rect := coverContentRect(img)
+		contentAspect := float64(rect.Dx()) / float64(rect.Dy())
+		panel := coverPanel{img: img, rect: rect}
+		if contentAspect > limitAspect {
+			if len(fallback) < libraryCoverSourceLimit {
+				fallback = append(fallback, panel)
+			}
+			continue
+		}
+		panels = append(panels, panel)
 		if len(panels) >= libraryCoverSourceLimit {
 			break
 		}
@@ -542,9 +545,61 @@ func selectCoverPanels(images [][]byte, width, height int) []image.Image {
 	return panels
 }
 
+// coverContentRect 返回图片去掉四周纯黑/近黑边后的区域（相对原图坐标）。
+//
+// 只处理「整行/整列都接近纯黑」的边界，隔行采样 32 个点判断，大图也不会慢；
+// 裁完小于原图 1/8 或结果异常时按原图处理，避免把暗调照片误裁。
+func coverContentRect(img image.Image) image.Rectangle {
+	b := img.Bounds()
+	if img == nil || b.Dx() < 8 || b.Dy() < 8 {
+		return b
+	}
+	const samples = 32
+	nearBlack := func(c color.Color) bool {
+		r, g, bl, _ := c.RGBA()
+		return r>>8 < 20 && g>>8 < 20 && bl>>8 < 20
+	}
+	rowBlack := func(y int) bool {
+		for i := 0; i < samples; i++ {
+			x := b.Min.X + (b.Dx()-1)*i/(samples-1)
+			if !nearBlack(img.At(x, y)) {
+				return false
+			}
+		}
+		return true
+	}
+	colBlack := func(x int) bool {
+		for i := 0; i < samples; i++ {
+			y := b.Min.Y + (b.Dy()-1)*i/(samples-1)
+			if !nearBlack(img.At(x, y)) {
+				return false
+			}
+		}
+		return true
+	}
+	top, bottom := b.Min.Y, b.Max.Y
+	for top < bottom && rowBlack(top) {
+		top++
+	}
+	for bottom > top && rowBlack(bottom-1) {
+		bottom--
+	}
+	left, right := b.Min.X, b.Max.X
+	for left < right && colBlack(left) {
+		left++
+	}
+	for right > left && colBlack(right-1) {
+		right--
+	}
+	if right-left < b.Dx()/8 || bottom-top < b.Dy()/8 {
+		return b
+	}
+	return image.Rect(left, top, right, bottom)
+}
+
 // libraryCoverLayoutVersion 进缓存键：拼图分格规则变化时改这个值，让旧成品
 // 全部失效重生成，避免客户端一直吃到老布局的缓存图。
-const libraryCoverLayoutVersion = "layout-v4"
+const libraryCoverLayoutVersion = "layout-v5"
 
 // libraryCoverWideSourceRatio 是「这张图比格子宽太多，不能硬裁」的判定倍数。
 //
@@ -588,16 +643,19 @@ func decodeCoverImage(data []byte) (image.Image, bool) {
 	return img, true
 }
 
-// drawCoverCell 把一张图放进目标格子。
+// drawCoverCell 把一张图放进目标格子（只画 panel.rect 这块有效区域，黑边不参与）。
 //
 // 比例差别在 1.35 倍以内就中心裁切铺满；横版塞进竖栏（差太多）时整张缩进居中，
 // 用同图模糊压暗的背景填满空隙，避免裁成一条窄缝。单张铺满 16:9 画布时也一样
 // 走缩进，否则竖版海报会被裁掉大半张脸；多栏布局不缩进，否则栏内会多出竖条。
-func drawCoverCell(dst *image.RGBA, cell image.Rectangle, src image.Image, solePanel bool) {
-	if src == nil || cell.Dx() <= 0 || cell.Dy() <= 0 {
+func drawCoverCell(dst *image.RGBA, cell image.Rectangle, panel coverPanel, solePanel bool) {
+	if panel.img == nil || cell.Dx() <= 0 || cell.Dy() <= 0 {
 		return
 	}
-	bounds := src.Bounds()
+	bounds := panel.rect
+	if bounds.Dx() <= 0 || bounds.Dy() <= 0 {
+		bounds = panel.img.Bounds()
+	}
 	srcW, srcH := bounds.Dx(), bounds.Dy()
 	if srcW <= 0 || srcH <= 0 {
 		return
@@ -606,7 +664,7 @@ func drawCoverCell(dst *image.RGBA, cell image.Rectangle, src image.Image, soleP
 	srcAspect := float64(srcW) / float64(srcH)
 	if srcAspect > targetAspect*libraryCoverWideSourceRatio ||
 		(solePanel && srcAspect < targetAspect) {
-		drawCoverCellContained(dst, cell, src)
+		drawCoverCellContained(dst, cell, panel, bounds)
 		return
 	}
 	crop := coverCropRect(bounds, targetAspect)
@@ -615,7 +673,7 @@ func drawCoverCell(dst *image.RGBA, cell image.Rectangle, src image.Image, soleP
 	if scale < imageResizeCheapScaleRatio {
 		scaler = draw.ApproxBiLinear
 	}
-	scaler.Scale(dst, cell, src, crop, draw.Src, nil)
+	scaler.Scale(dst, cell, panel.img, crop, draw.Src, nil)
 }
 
 // coverCropRect 返回按目标比例从中心裁出的矩形。
@@ -649,19 +707,18 @@ func coverCropRect(bounds image.Rectangle, targetAspect float64) image.Rectangle
 //
 // 做法是先把原图按填充比例缩到 ~32px 宽（此时细节已经丢光），再放大回格子，
 // 低成本得到一张模糊底；不引额外依赖，2 核机器上也扛得住。
-func drawCoverCellContained(dst *image.RGBA, cell image.Rectangle, src image.Image) {
+func drawCoverCellContained(dst *image.RGBA, cell image.Rectangle, panel coverPanel, bounds image.Rectangle) {
 	const bgWidth = 32
 	bgHeight := int(float64(cell.Dy())/float64(cell.Dx())*bgWidth + 0.5)
 	if bgHeight < 1 {
 		bgHeight = 1
 	}
 	tiny := image.NewRGBA(image.Rect(0, 0, bgWidth, bgHeight))
-	draw.CatmullRom.Scale(tiny, tiny.Bounds(), src,
-		coverCropRect(src.Bounds(), float64(bgWidth)/float64(bgHeight)), draw.Src, nil)
+	draw.CatmullRom.Scale(tiny, tiny.Bounds(), panel.img,
+		coverCropRect(bounds, float64(bgWidth)/float64(bgHeight)), draw.Src, nil)
 	dimRGBA(tiny, libraryCoverBackdropDim)
 	draw.CatmullRom.Scale(dst, cell, tiny, tiny.Bounds(), draw.Src, nil)
 
-	bounds := src.Bounds()
 	fitW := cell.Dx()
 	fitH := int(float64(bounds.Dy())*float64(fitW)/float64(bounds.Dx()) + 0.5)
 	if fitH > cell.Dy() {
@@ -673,7 +730,7 @@ func drawCoverCellContained(dst *image.RGBA, cell image.Rectangle, src image.Ima
 	}
 	x0 := cell.Min.X + (cell.Dx()-fitW)/2
 	y0 := cell.Min.Y + (cell.Dy()-fitH)/2
-	draw.CatmullRom.Scale(dst, image.Rect(x0, y0, x0+fitW, y0+fitH), src, bounds, draw.Src, nil)
+	draw.CatmullRom.Scale(dst, image.Rect(x0, y0, x0+fitW, y0+fitH), panel.img, bounds, draw.Src, nil)
 }
 
 // dimRGBA 按系数压暗整张图（保持 alpha 不变）。

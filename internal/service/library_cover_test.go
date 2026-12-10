@@ -403,3 +403,72 @@ func TestComposeLibraryCoverFallsBackWhenAllWide(t *testing.T) {
 		t.Fatalf("frame %v looks empty", mid)
 	}
 }
+
+// letterboxJPEG 生成「竖版文件里嵌一段横版画面」的图：上下是纯黑边，中间是
+// 指定颜色的横带。手机截图/录屏最常见的形态。
+func letterboxJPEG(t *testing.T, band color.Color, w, h, bandH int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	y0 := (h - bandH) / 2
+	for y := y0; y < y0+bandH && y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, band)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("encode jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestCoverContentRectTrimsLetterbox 保证「黑边内的真实画面比例」能被算出来：
+// 600x1000 的竖版文件、中间 200px 高是内容，去黑边后应是 3:1 的横图。
+func TestCoverContentRectTrimsLetterbox(t *testing.T) {
+	data := letterboxJPEG(t, color.RGBA{R: 220, A: 255}, 600, 1000, 200)
+	img, ok := decodeCoverImage(data)
+	if !ok {
+		t.Fatal("decode letterbox image")
+	}
+	rect := coverContentRect(img)
+	if got := rect.Dy(); got < 190 || got > 215 {
+		t.Fatalf("content height = %d, want ~200（黑边应被裁掉）", got)
+	}
+	if aspect := float64(rect.Dx()) / float64(rect.Dy()); aspect < 2.5 {
+		t.Fatalf("content aspect = %.2f, want > 2.5（去黑边后是横图）", aspect)
+	}
+}
+
+// TestComposeLibraryCoverSkipsLetterboxedPortrait 保证「竖版文件 + 横版内容」
+// 不会混进封面：那张图按文件比例是竖的，去黑边后才看得出是横的，必须被排除。
+func TestComposeLibraryCoverSkipsLetterboxedPortrait(t *testing.T) {
+	images := [][]byte{
+		letterboxJPEG(t, color.RGBA{R: 220, A: 255}, 600, 1000, 200), // 伪竖版，应排除
+		solidJPEG(t, color.RGBA{G: 220, A: 255}, 200, 300),
+		solidJPEG(t, color.RGBA{B: 220, A: 255}, 200, 300),
+	}
+	out, err := composeLibraryCover(images, 480, 270)
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	img := decodeJPEG(t, out)
+	pixel := func(x, y int) color.RGBA {
+		r, g, b, _ := img.At(x, y).RGBA()
+		return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: 255}
+	}
+	// 只剩两张竖版 → 两栏：x=120 绿，x=360 蓝；红（伪竖版）不该出现。
+	if got := pixel(120, 135); int(got.G) <= int(got.R)+40 || int(got.G) <= int(got.B)+40 {
+		t.Fatalf("column 1 = %v, want green", got)
+	}
+	if got := pixel(360, 135); int(got.B) <= int(got.R)+40 || int(got.B) <= int(got.G)+40 {
+		t.Fatalf("column 2 = %v, want blue", got)
+	}
+	for _, x := range []int{120, 240, 360} {
+		for _, y := range []int{20, 135, 250} {
+			got := pixel(x, y)
+			if int(got.R) > int(got.G)+60 && int(got.R) > int(got.B)+60 {
+				t.Fatalf("letterboxed red poster leaked at (%d,%d): %v", x, y, got)
+			}
+		}
+	}
+}
