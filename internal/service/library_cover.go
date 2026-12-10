@@ -41,13 +41,17 @@ const (
 	libraryCoverMaxWidth      = 1920
 	libraryCoverAspect        = 16.0 / 9.0
 
-	// libraryCoverSourceLimit 是拼图实际取用的成员海报数上限。
+	// libraryCoverSourceLimit 是拼图实际入画的成员海报数上限。
 	//
-	// 封面是竖切分栏：三栏在 16:9 画布上每栏接近 3:5，既保留海报主体，又能
-	// 让一个库有多部作品可辨识；再多就会把海报裁成很窄的竖条。
+	// 封面固定「左中右」竖栏：三栏在 16:9 画布上每栏接近 3:5，既保留海报主体，
+	// 又能让一个库有多部作品可辨识；再多就会把海报裁成很窄的竖条。
 	libraryCoverSourceLimit = 3
-	// libraryCoverMaxPanels 是合成函数能接受的最多分栏数（更长的来源列表
-	// 只取前几张）。留 4 是给「按库类型调栏数」留的余量。
+	// libraryCoverProbeLimit 是挑来源时先取回多少张候选。
+	//
+	// 横版海报（比例比竖栏宽太多）不纳入封面，会被跳过，所以候选必须多取几张，
+	// 否则前 3 张全是横版时就凑不出画面。
+	libraryCoverProbeLimit = 12
+	// libraryCoverMaxPanels 是一次并发拉取的图片数上限（也是分栏数硬上限）。
 	libraryCoverMaxPanels = 4
 	// libraryCoverCandidatePool 是挑选海报时的候选池大小。只看最近的一批
 	// 成员，避免为一个库封面扫全库；对「最新入库」的库来说这批就是它最好
@@ -106,8 +110,8 @@ func LibraryCoverSources(ctx context.Context, repos *repository.Container, libra
 	if repos == nil || repos.Media == nil || strings.TrimSpace(libraryID) == "" {
 		return nil
 	}
-	if limit <= 0 || limit > libraryCoverSourceLimit {
-		limit = libraryCoverSourceLimit
+	if limit <= 0 || limit > libraryCoverProbeLimit {
+		limit = libraryCoverProbeLimit
 	}
 	if cached, ok := cachedLibraryCoverSources(libraryID); ok {
 		if len(cached) > limit {
@@ -144,22 +148,44 @@ func LibraryCoverSources(ctx context.Context, repos *repository.Container, libra
 	// 评分高的优先；同分保持数据库顺序（最近的在前），封面更贴近「最新入库」。
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
 
+	// 明显比竖栏宽的海报（横版 16:9 之类）不纳入封面：塞进 3:5 的竖栏只能裁成
+	// 一条窄缝。本地海报直接读文件头判断宽高比，代价只是一次 open + DecodeConfig；
+	// 远程地址没法预判，先放行，交给合成阶段的 selectCoverPanels 兜底。
 	out := make([]string, 0, limit)
-	seenKey := make(map[string]struct{}, limit)
-	seenURL := make(map[string]struct{}, limit)
-	for _, item := range candidates {
-		if len(out) >= limit {
-			break
-		}
+	wide := make([]string, 0, limit)
+	seenKey := make(map[string]struct{}, len(candidates))
+	seenURL := make(map[string]struct{}, len(candidates))
+	addCandidate := func(dst []string, item candidate) []string {
 		if _, ok := seenKey[item.key]; ok {
-			continue
+			return dst
 		}
 		if _, ok := seenURL[item.url]; ok {
-			continue
+			return dst
 		}
 		seenKey[item.key] = struct{}{}
 		seenURL[item.url] = struct{}{}
-		out = append(out, item.url)
+		return append(dst, item.url)
+	}
+	for _, item := range candidates {
+		if len(out) >= limit && len(wide) >= limit {
+			break
+		}
+		if aspect, ok := localPosterAspect(item.url); ok && aspect > libraryCoverColumnAspectLimit {
+			if len(wide) < limit {
+				wide = addCandidate(wide, item)
+			}
+			continue
+		}
+		if len(out) < limit {
+			out = addCandidate(out, item)
+		}
+	}
+	// 一张合格的都没有（整库横版）时才用横版，保证库不会没有封面。
+	for _, url := range wide {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, url)
 	}
 	if len(out) == 0 {
 		rememberLibraryCoverSources(libraryID, nil)
@@ -313,6 +339,7 @@ func (p *ImageProxy) coverSourceBytes(ctx context.Context, raw string) ([]byte, 
 // 让 Emby（按客户端 maxWidth/maxHeight）与 Web/App（固定档位）各用自己的成品。
 func (p *ImageProxy) libraryCoverCachePath(libraryID string, sources []string, width, height int) (string, string) {
 	h := sha256.New()
+	_, _ = io.WriteString(h, libraryCoverLayoutVersion)
 	for _, src := range sources {
 		_, _ = io.WriteString(h, src)
 		_, _ = h.Write([]byte{0})
@@ -378,7 +405,7 @@ func normalizeCoverSources(sources []string) []string {
 		}
 		seen[raw] = struct{}{}
 		out = append(out, raw)
-		if len(out) >= libraryCoverMaxPanels {
+		if len(out) >= libraryCoverProbeLimit {
 			break
 		}
 	}
@@ -413,13 +440,15 @@ func libraryCoverCanvas(width, height int) (int, int) {
 	return width, height
 }
 
-// composeLibraryCover 把若干张海报拼成库封面：竖切成若干等宽竖条。
+// composeLibraryCover 把若干张海报拼成库封面：始终左中右等宽竖栏（1 张铺满，
+// 2–4 张等分），不做上下叠放。
 //
-//   - 1 张：铺满整块画布；
-//   - 2 张：左右各一半（默认形态，对应网页/客户端卡片的分屏观感）；
-//   - 3/4 张：三等分 / 四等分竖条。
+// 选片先按宽高比过滤（见 selectCoverPanels）：明显比竖栏宽的横版海报不纳入封面。
+// 剩下的图再按比例决定格内画法：
 //
-// 每格按中心裁切铺满（crop-to-fill），这样不同比例的海报都能对齐分栏。
+//   - 比例接近格子的图（竖版海报 2:3 放进 3:5 的栏）按中心裁切铺满，裁切很小；
+//   - 整库只有横版时回退用横版：整张等比缩进格子居中，空隙用同图模糊压暗的
+//     背景填满，既不把画面裁成一条窄缝，也不露黑边。
 func composeLibraryCover(images [][]byte, width, height int) ([]byte, error) {
 	if len(images) == 0 {
 		return nil, errors.New("no images to compose")
@@ -427,38 +456,116 @@ func composeLibraryCover(images [][]byte, width, height int) ([]byte, error) {
 	if width <= 0 || height <= 0 {
 		return nil, errors.New("invalid cover size")
 	}
-	decoded := make([]image.Image, 0, len(images))
-	for _, data := range images {
-		img, ok := decodeCoverImage(data)
-		if ok {
-			decoded = append(decoded, img)
-		}
-		if len(decoded) >= libraryCoverMaxPanels {
-			break
-		}
-	}
+	decoded := selectCoverPanels(images, width, height)
 	if len(decoded) == 0 {
 		return nil, errors.New("no decodable cover images")
 	}
 	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
-	cells := make([]image.Rectangle, 0, len(decoded))
-	if len(decoded) == 1 {
-		cells = append(cells, canvas.Bounds())
-	} else {
-		for i := range decoded {
-			x0 := width * i / len(decoded)
-			x1 := width * (i + 1) / len(decoded)
-			cells = append(cells, image.Rect(x0, 0, x1, height))
-		}
-	}
+	cells := libraryCoverCells(len(decoded), width, height)
 	for i, cell := range cells {
-		drawCoverCell(canvas, cell, decoded[i])
+		drawCoverCell(canvas, cell, decoded[i], len(cells) == 1)
 	}
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: libraryCoverQuality}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// libraryCoverColumnAspectLimit 是「能进竖栏」的海报宽高比上限。
+//
+// 3 栏时每栏比例 = (480/3)/270 ≈ 0.59，留 1.35 倍容差 → 约 0.80：
+// 竖版 2:3 的 0.67 合格，方形 1.0 与横版 1.78 不合格（会被排除出封面）。
+const libraryCoverColumnAspectLimit = (libraryCoverDefaultWidth / 3.0) / libraryCoverDefaultHeight * libraryCoverWideSourceRatio
+
+// localPosterAspect 读本地海报文件头拿宽高比。
+//
+// 远程地址、非本地路径、格式不支持或解码失败一律返回 ok=false，调用方按
+// 「先放行」处理 —— 宁可多一张，也不要因为读不出尺寸把库封面做成空的。
+func localPosterAspect(raw string) (float64, bool) {
+	if !isLocalImagePath(raw) {
+		return 0, false
+	}
+	f, err := os.Open(filepath.Clean(raw)) // #nosec G304 -- path comes from the media row, same whitelist as coverSourceBytes.
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = f.Close() }()
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, false
+	}
+	return float64(cfg.Width) / float64(cfg.Height), true
+}
+
+// selectCoverPanels 挑出真正入画的海报。
+//
+// 明显比竖栏宽的海报（横版 16:9、4:3 之类）不纳入封面：塞进 3:5 的竖栏只能裁成
+// 一条窄缝，就是「封面拼错了」的观感。候选里一张合格的都没有时，才回退用横版
+// （由 drawCoverCell 走「整张缩进 + 模糊底」），保证库里总有封面。
+func selectCoverPanels(images [][]byte, width, height int) []image.Image {
+	if len(images) == 0 {
+		return nil
+	}
+	columnAspect := float64(width) / float64(libraryCoverSourceLimit) / float64(height)
+	limitAspect := columnAspect * libraryCoverWideSourceRatio
+	panels := make([]image.Image, 0, libraryCoverSourceLimit)
+	fallback := make([]image.Image, 0, libraryCoverSourceLimit)
+	for _, data := range images {
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+			continue
+		}
+		if cfg.Width*cfg.Height > imageResizeMaxSourcePixels {
+			continue
+		}
+		if float64(cfg.Width)/float64(cfg.Height) > limitAspect {
+			if len(fallback) < libraryCoverSourceLimit {
+				if img, ok := decodeCoverImage(data); ok {
+					fallback = append(fallback, img)
+				}
+			}
+			continue
+		}
+		img, ok := decodeCoverImage(data)
+		if !ok {
+			continue
+		}
+		panels = append(panels, img)
+		if len(panels) >= libraryCoverSourceLimit {
+			break
+		}
+	}
+	if len(panels) == 0 {
+		return fallback
+	}
+	return panels
+}
+
+// libraryCoverLayoutVersion 进缓存键：拼图分格规则变化时改这个值，让旧成品
+// 全部失效重生成，避免客户端一直吃到老布局的缓存图。
+const libraryCoverLayoutVersion = "layout-v4"
+
+// libraryCoverWideSourceRatio 是「这张图比格子宽太多，不能硬裁」的判定倍数。
+//
+// 竖版海报 0.67 放进 0.59 的竖栏只有 1.13 倍，直接裁几乎无损；横版 1.78 是
+// 3.0 倍，硬裁只剩中间三分之一宽度，所以超过 1.35 倍改走「整张缩进 + 模糊底」。
+const libraryCoverWideSourceRatio = 1.35
+
+// libraryCoverBackdropDim 是模糊背景的压暗系数，让居中的正图能跳出来。
+const libraryCoverBackdropDim = 0.55
+
+// libraryCoverCells 永远等分竖栏：1 张铺满，2–4 张等宽。分栏固定成「左中右」，
+// 不做上下叠放；横版海报默认被 selectCoverPanels 挡在封面之外，不进这个函数。
+func libraryCoverCells(count, width, height int) []image.Rectangle {
+	if count <= 1 {
+		return []image.Rectangle{image.Rect(0, 0, width, height)}
+	}
+	cells := make([]image.Rectangle, 0, count)
+	for i := 0; i < count; i++ {
+		cells = append(cells, image.Rect(width*i/count, 0, width*(i+1)/count, height))
+	}
+	return cells
 }
 
 // decodeCoverImage 解码一张海报，并对异常大的图做像素上限保护：一次拼图
@@ -481,8 +588,12 @@ func decodeCoverImage(data []byte) (image.Image, bool) {
 	return img, true
 }
 
-// drawCoverCell 把一张图按中心裁切铺满目标格子。
-func drawCoverCell(dst *image.RGBA, cell image.Rectangle, src image.Image) {
+// drawCoverCell 把一张图放进目标格子。
+//
+// 比例差别在 1.35 倍以内就中心裁切铺满；横版塞进竖栏（差太多）时整张缩进居中，
+// 用同图模糊压暗的背景填满空隙，避免裁成一条窄缝。单张铺满 16:9 画布时也一样
+// 走缩进，否则竖版海报会被裁掉大半张脸；多栏布局不缩进，否则栏内会多出竖条。
+func drawCoverCell(dst *image.RGBA, cell image.Rectangle, src image.Image, solePanel bool) {
 	if src == nil || cell.Dx() <= 0 || cell.Dy() <= 0 {
 		return
 	}
@@ -493,28 +604,88 @@ func drawCoverCell(dst *image.RGBA, cell image.Rectangle, src image.Image) {
 	}
 	targetAspect := float64(cell.Dx()) / float64(cell.Dy())
 	srcAspect := float64(srcW) / float64(srcH)
-	crop := bounds
-	if srcAspect > targetAspect {
-		cropW := int(float64(srcH)*targetAspect + 0.5)
-		if cropW < 1 {
-			cropW = 1
-		}
-		x0 := bounds.Min.X + (srcW-cropW)/2
-		crop = image.Rect(x0, bounds.Min.Y, x0+cropW, bounds.Max.Y)
-	} else if srcAspect < targetAspect {
-		cropH := int(float64(srcW)/targetAspect + 0.5)
-		if cropH < 1 {
-			cropH = 1
-		}
-		y0 := bounds.Min.Y + (srcH-cropH)/2
-		crop = image.Rect(bounds.Min.X, y0, bounds.Max.X, y0+cropH)
+	if srcAspect > targetAspect*libraryCoverWideSourceRatio ||
+		(solePanel && srcAspect < targetAspect) {
+		drawCoverCellContained(dst, cell, src)
+		return
 	}
+	crop := coverCropRect(bounds, targetAspect)
 	scale := float64(cell.Dx()) / float64(crop.Dx())
 	var scaler draw.Scaler = draw.CatmullRom
 	if scale < imageResizeCheapScaleRatio {
 		scaler = draw.ApproxBiLinear
 	}
 	scaler.Scale(dst, cell, src, crop, draw.Src, nil)
+}
+
+// coverCropRect 返回按目标比例从中心裁出的矩形。
+func coverCropRect(bounds image.Rectangle, targetAspect float64) image.Rectangle {
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW <= 0 || srcH <= 0 || targetAspect <= 0 {
+		return bounds
+	}
+	srcAspect := float64(srcW) / float64(srcH)
+	switch {
+	case srcAspect > targetAspect:
+		cropW := int(float64(srcH)*targetAspect + 0.5)
+		if cropW < 1 {
+			cropW = 1
+		}
+		x0 := bounds.Min.X + (srcW-cropW)/2
+		return image.Rect(x0, bounds.Min.Y, x0+cropW, bounds.Max.Y)
+	case srcAspect < targetAspect:
+		cropH := int(float64(srcW)/targetAspect + 0.5)
+		if cropH < 1 {
+			cropH = 1
+		}
+		y0 := bounds.Min.Y + (srcH-cropH)/2
+		return image.Rect(bounds.Min.X, y0, bounds.Max.X, y0+cropH)
+	default:
+		return bounds
+	}
+}
+
+// drawCoverCellContained 把整张图等比缩进格子居中，背景用同图模糊压暗填满。
+//
+// 做法是先把原图按填充比例缩到 ~32px 宽（此时细节已经丢光），再放大回格子，
+// 低成本得到一张模糊底；不引额外依赖，2 核机器上也扛得住。
+func drawCoverCellContained(dst *image.RGBA, cell image.Rectangle, src image.Image) {
+	const bgWidth = 32
+	bgHeight := int(float64(cell.Dy())/float64(cell.Dx())*bgWidth + 0.5)
+	if bgHeight < 1 {
+		bgHeight = 1
+	}
+	tiny := image.NewRGBA(image.Rect(0, 0, bgWidth, bgHeight))
+	draw.CatmullRom.Scale(tiny, tiny.Bounds(), src,
+		coverCropRect(src.Bounds(), float64(bgWidth)/float64(bgHeight)), draw.Src, nil)
+	dimRGBA(tiny, libraryCoverBackdropDim)
+	draw.CatmullRom.Scale(dst, cell, tiny, tiny.Bounds(), draw.Src, nil)
+
+	bounds := src.Bounds()
+	fitW := cell.Dx()
+	fitH := int(float64(bounds.Dy())*float64(fitW)/float64(bounds.Dx()) + 0.5)
+	if fitH > cell.Dy() {
+		fitH = cell.Dy()
+		fitW = int(float64(bounds.Dx())*float64(fitH)/float64(bounds.Dy()) + 0.5)
+	}
+	if fitW < 1 || fitH < 1 {
+		return
+	}
+	x0 := cell.Min.X + (cell.Dx()-fitW)/2
+	y0 := cell.Min.Y + (cell.Dy()-fitH)/2
+	draw.CatmullRom.Scale(dst, image.Rect(x0, y0, x0+fitW, y0+fitH), src, bounds, draw.Src, nil)
+}
+
+// dimRGBA 按系数压暗整张图（保持 alpha 不变）。
+func dimRGBA(img *image.RGBA, factor float64) {
+	if img == nil || factor <= 0 || factor >= 1 {
+		return
+	}
+	for i := 0; i+3 < len(img.Pix); i += 4 {
+		img.Pix[i] = uint8(float64(img.Pix[i]) * factor)
+		img.Pix[i+1] = uint8(float64(img.Pix[i+1]) * factor)
+		img.Pix[i+2] = uint8(float64(img.Pix[i+2]) * factor)
+	}
 }
 
 // writeFileAtomic 先写临时文件再 rename，避免并发的读取方读到半个文件。
