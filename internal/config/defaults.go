@@ -37,7 +37,11 @@ func setDefaults(v *viper.Viper) {
 
 	v.SetDefault("secrets.jwt_secret", "")
 
-	v.SetDefault("logging.level", "warn")
+	// logging.level 默认 info：播放链路（strm redirect cache_hit/cache_miss/
+	// unavailable）、http 请求、strm sync 汇总都是 Info 级，默认 warn 会让
+	// app.log 里一条 info 都没有。可在 settings 里用 log.level 覆盖，
+	// 改完重启进程生效。warn.log / error.log 的拆分不受影响。
+	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "console")
 	v.SetDefault("logging.enable_rotation", true)
 	v.SetDefault("logging.max_size_mb", 20)

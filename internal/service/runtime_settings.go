@@ -102,6 +102,10 @@ func ApplyRuntimeSetting(cfg *config.Config, key, value string) {
 		}
 	case "transcode.video_bitrate", "transcoder.video_bitrate":
 		cfg.Transcoder.VideoBitrate = value
+	case "log.level", "logging.level":
+		// 只把值落到 cfg：级别校验与生效在 cmd/server 构建 logger 时完成
+		// （非法值回落 info 并写一条 warn）。改完需要重启进程才生效，不做热更新。
+		cfg.Logging.Level = strings.ToLower(value)
 	case "https.enabled":
 		cfg.App.HTTPSEnabled = parseBoolSetting(value, false)
 	case "https.cert":

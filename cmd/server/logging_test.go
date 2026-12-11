@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/truewhile/MeBox/internal/config"
 )
@@ -63,7 +64,7 @@ func TestProductionLoggerWritesConfiguredInfoToAppLogAndSplitsWarnError(t *testi
 	}
 }
 
-func TestProductionLoggerDefaultsToWarnInAppLog(t *testing.T) {
+func TestProductionLoggerDefaultsToInfoInAppLog(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{}
 	cfg.App.DataDir = dir
@@ -76,8 +77,14 @@ func TestProductionLoggerDefaultsToWarnInAppLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeFn()
-	log.Info("info should stay quiet by default")
-	log.Warn("warning should be stored")
+	if !log.Core().Enabled(zapcore.InfoLevel) {
+		t.Fatal("默认级别必须放行 info：播放链路的诊断事件都是 Info 级")
+	}
+	if log.Core().Enabled(zapcore.DebugLevel) {
+		t.Fatal("默认级别不应放行 debug")
+	}
+	log.Info("info should be stored by default")
+	log.Warn("warning should be stored by default")
 	_ = log.Sync()
 
 	appBytes, err := os.ReadFile(filepath.Join(dir, "logs", "app.log"))
@@ -85,11 +92,73 @@ func TestProductionLoggerDefaultsToWarnInAppLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	appLog := string(appBytes)
-	if strings.Contains(appLog, "info should stay quiet by default") {
-		t.Fatalf("default logger should not store info: %s", appLog)
+	if !strings.Contains(appLog, "info should be stored by default") {
+		t.Fatalf("default logger should store info: %s", appLog)
 	}
-	if !strings.Contains(appLog, "warning should be stored") {
+	if !strings.Contains(appLog, "warning should be stored by default") {
 		t.Fatalf("default logger should store warn: %s", appLog)
+	}
+
+	warnBytes, err := os.ReadFile(filepath.Join(dir, "logs", "warn.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(warnBytes), "info should be stored by default") {
+		t.Fatalf("warn log must not receive info: %s", warnBytes)
+	}
+}
+
+func TestLoggerWarnLevelSettingDisablesInfo(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{}
+	cfg.App.DataDir = dir
+	cfg.Logging.Level = "warn"
+	cfg.Logging.Format = "json"
+	cfg.Logging.OutputPath = filepath.Join(dir, "logs")
+	cfg.Logging.EnableRotation = true
+
+	log, closeFn, err := newLoggerWithCloser(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFn()
+	if log.Core().Enabled(zapcore.InfoLevel) {
+		t.Fatal("level=warn 时不应放行 info")
+	}
+	if !log.Core().Enabled(zapcore.WarnLevel) {
+		t.Fatal("level=warn 时必须放行 warn")
+	}
+}
+
+func TestLoggerFallsBackToInfoOnInvalidLevel(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{}
+	cfg.App.DataDir = dir
+	cfg.Logging.Level = "verbose"
+	cfg.Logging.Format = "json"
+	cfg.Logging.OutputPath = filepath.Join(dir, "logs")
+	cfg.Logging.EnableRotation = true
+
+	log, closeFn, err := newLoggerWithCloser(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFn()
+	if !log.Core().Enabled(zapcore.InfoLevel) {
+		t.Fatal("非法级别必须回落到 info，而不是静默按 warn 跑")
+	}
+	_ = log.Sync()
+
+	warnBytes, err := os.ReadFile(filepath.Join(dir, "logs", "warn.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	warnLog := string(warnBytes)
+	if !strings.Contains(warnLog, "invalid log level") {
+		t.Fatalf("非法级别应写一条 warn：%s", warnLog)
+	}
+	if !strings.Contains(warnLog, "verbose") {
+		t.Fatalf("warn 里应带上非法原值：%s", warnLog)
 	}
 }
 

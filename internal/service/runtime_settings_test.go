@@ -42,6 +42,27 @@ func TestApplyRuntimeSettingTranscodeSwitches(t *testing.T) {
 	}
 }
 
+func TestApplyRuntimeSettingLogLevel(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Logging.Level = "info"
+
+	ApplyRuntimeSetting(cfg, "log.level", "WARN")
+	if cfg.Logging.Level != "warn" {
+		t.Fatalf("log.level = %q, want warn（大小写归一）", cfg.Logging.Level)
+	}
+
+	ApplyRuntimeSetting(cfg, "logging.level", "debug")
+	if cfg.Logging.Level != "debug" {
+		t.Fatalf("logging.level alias = %q, want debug", cfg.Logging.Level)
+	}
+
+	// 非法值原样落到 cfg，由 cmd/server 构建 logger 时回落 info 并写 warn。
+	ApplyRuntimeSetting(cfg, "log.level", "verbose")
+	if cfg.Logging.Level != "verbose" {
+		t.Fatalf("invalid value should be kept for logger-side fallback, got %q", cfg.Logging.Level)
+	}
+}
+
 func TestApplyRuntimeSettingMemoryCacheLimit(t *testing.T) {
 	cfg := &config.Config{}
 

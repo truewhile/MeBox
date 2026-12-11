@@ -11,6 +11,14 @@ import (
 	"github.com/truewhile/MeBox/internal/config"
 )
 
+// defaultLogLevel 是未显式配置级别时的默认值。
+//
+// 必须是 info：播放链路（strm redirect cache_hit / cache_miss /
+// unavailable、http 请求、strm sync 汇总）这些关键诊断事件都是 Info 级。
+// 早期默认 warn 的结果是 app.log 里一条 info 都没有，排查时看起来像
+// 代码根本没跑。
+const defaultLogLevel = "info"
+
 // newLogger 根据 cfg.Logging 构建 Zap。
 func newLogger(cfg *config.Config) (*zap.Logger, error) {
 	log, _, err := newLoggerWithCloser(cfg)
@@ -22,7 +30,7 @@ func newLoggerWithCloser(cfg *config.Config) (*zap.Logger, func(), error) {
 		log, err := zap.NewDevelopment()
 		return log, func() {}, err
 	}
-	level := configuredLogLevel(cfg.Logging.Level)
+	level, invalidLevel := configuredLogLevel(cfg.Logging.Level)
 	encoderCfg := zap.NewProductionEncoderConfig()
 	encoderCfg.EncodeTime = zapcore.ISO8601TimeEncoder
 	var encoder zapcore.Encoder
@@ -69,19 +77,56 @@ func newLoggerWithCloser(cfg *config.Config) (*zap.Logger, func(), error) {
 			_ = c()
 		}
 	}
-	return zap.New(zapcore.NewTee(cores...), zap.AddCaller(), zap.AddStacktrace(zapcore.ErrorLevel), zap.ErrorOutput(zapcore.Lock(os.Stderr))), closeFn, nil
+	logger := zap.New(zapcore.NewTee(cores...), zap.AddCaller(), zap.AddStacktrace(zapcore.ErrorLevel), zap.ErrorOutput(zapcore.Lock(os.Stderr)))
+	if invalidLevel != "" {
+		// 非法级别回落到 info 而不是静默按 warn 跑：级别写错时最需要日志，
+		// 静默降级会让「日志里什么都没有」再次变成排查黑洞。
+		logger.Warn("invalid log level, falling back to info",
+			zap.String("value", invalidLevel),
+			zap.String("fallback", defaultLogLevel))
+	}
+	return logger, closeFn, nil
 }
 
-func configuredLogLevel(raw string) zapcore.Level {
-	level := zapcore.WarnLevel
-	raw = strings.TrimSpace(raw)
-	if raw != "" {
-		var parsed zapcore.Level
-		if err := parsed.UnmarshalText([]byte(raw)); err == nil {
-			level = parsed
-		}
+// normalizeLogLevel 把配置值收敛到 debug|info|warn|error。
+// 空字符串按默认 info 处理；第二个返回值表示原始值是否合法。
+func normalizeLogLevel(raw string) (zapcore.Level, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return zapcore.InfoLevel, true
+	case "debug":
+		return zapcore.DebugLevel, true
+	case "info":
+		return zapcore.InfoLevel, true
+	case "warn":
+		return zapcore.WarnLevel, true
+	case "error":
+		return zapcore.ErrorLevel, true
+	default:
+		return zapcore.InfoLevel, false
 	}
-	return level
+}
+
+// configuredLogLevel 返回实际生效的级别；非法值回落到 defaultLogLevel。
+// 第二个返回值是非法原始值（合法时为空），调用方负责写一条 warn。
+func configuredLogLevel(raw string) (zapcore.Level, string) {
+	level, ok := normalizeLogLevel(raw)
+	if !ok {
+		return zapcore.InfoLevel, strings.TrimSpace(raw)
+	}
+	return level, ""
+}
+
+// logLevelWouldChange 判断两份级别配置是否等价（用于启动阶段决定要不要
+// 按持久化设置重建 logger）。非法值一律视为「有变化」，这样写错的设置会
+// 走一次重建并留下 warn，而不是被静默忽略。
+func logLevelWouldChange(before, after string) bool {
+	beforeLevel, beforeOK := normalizeLogLevel(before)
+	afterLevel, afterOK := normalizeLogLevel(after)
+	if !beforeOK || !afterOK {
+		return !strings.EqualFold(strings.TrimSpace(before), strings.TrimSpace(after))
+	}
+	return beforeLevel != afterLevel
 }
 
 func logFilePaths(cfg *config.Config) (string, string, string) {

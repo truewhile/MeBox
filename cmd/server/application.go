@@ -22,6 +22,7 @@ import (
 type application struct {
 	cfg              *config.Config
 	logger           *zap.Logger
+	loggerCloser     func()
 	embyCompatLogger *zap.Logger
 	serverManager    *serverManager
 	services         *service.Container
@@ -44,9 +45,9 @@ func newApplication() (*application, error) {
 	}
 
 	app := &application{
-		cfg:        cfg,
-		logger:     logger,
-		closeFuncs: []func(){closeLogger},
+		cfg:          cfg,
+		logger:       logger,
+		loggerCloser: closeLogger,
 	}
 	if err := app.start(); err != nil {
 		app.closeLoggers()
@@ -101,7 +102,12 @@ func (a *application) start() error {
 	}
 
 	repos := repository.New(db)
+	// logger 在数据库打开之前就建好了（数据库自己的日志依赖它），那时读不到
+	// settings 表里的 log.level。这里把启动前的级别记下来，应用完持久化设置
+	// 后按需重建一次；改动 log.level 之后仍然要重启进程才生效（不做热更新）。
+	logLevelBefore := a.cfg.Logging.Level
 	service.ApplyRuntimeSettings(context.Background(), a.cfg, repos, a.logger)
+	a.applyLogLevelSetting(logLevelBefore)
 	applyCPUThreadLimit(a.cfg, a.logger)
 	a.services = service.NewWithVersion(a.cfg, a.logger, repos, appVersion)
 
@@ -148,6 +154,39 @@ func (a *application) start() error {
 	return nil
 }
 
+// applyLogLevelSetting 让持久化设置 log.level 在本次启动内生效。
+//
+// 启动顺序决定了必须在这里补一次：logger 在 config.Load 之后、数据库打开
+// 之前创建，而 log.level 存在 settings 表里，只有建库后读得到。若级别与
+// 启动时不同就重建 logger；改动设置本身不热更新，用户改完需要重启进程
+// （下次启动读到的就是新值）。
+//
+// 旧 logger 不在这里关闭：重建之前已经有组件拿到了旧指针（例如 gorm 的
+// 数据库日志），立刻关掉会让它们的日志写进已关闭的文件句柄。旧句柄登记到
+// closeFuncs，随进程退出统一关闭，两边写的是同一批文件，不会丢日志。
+func (a *application) applyLogLevelSetting(levelBefore string) {
+	if !logLevelWouldChange(levelBefore, a.cfg.Logging.Level) {
+		return
+	}
+	logger, closeLogger, err := newLoggerWithCloser(a.cfg)
+	if err != nil {
+		a.logger.Warn("rebuild logger for log.level setting failed",
+			zap.String("level", a.cfg.Logging.Level),
+			zap.String("previous", levelBefore),
+			zap.Error(err))
+		return
+	}
+	oldLogger, oldCloser := a.logger, a.loggerCloser
+	a.logger, a.loggerCloser = logger, closeLogger
+	if oldLogger != nil {
+		_ = oldLogger.Sync()
+	}
+	a.addCloser(oldCloser)
+	a.logger.Info("log level setting applied",
+		zap.String("level", a.cfg.Logging.Level),
+		zap.String("previous", levelBefore))
+}
+
 // Shutdown is idempotent and safe to call from both the tray handler and the
 // systray exit callback.
 func (a *application) Shutdown() error {
@@ -189,6 +228,10 @@ func (a *application) closeLoggers() {
 	a.closeMu.Lock()
 	closers := append([]func(){}, a.closeFuncs...)
 	a.closeFuncs = nil
+	if a.loggerCloser != nil {
+		closers = append(closers, a.loggerCloser)
+		a.loggerCloser = nil
+	}
 	a.closeMu.Unlock()
 
 	for i := len(closers) - 1; i >= 0; i-- {
