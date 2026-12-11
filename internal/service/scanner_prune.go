@@ -221,14 +221,17 @@ func (s *ScannerService) pruneVanishedRows(ctx context.Context, rows []vanishedR
 		}
 		return 0, nil
 	}
+	seenAt := time.Now()
 	stale := make([]string, 0, len(rows))
 	hard := make([]string, 0, len(rows))
+	present := make([]string, 0, len(rows))
 	for _, row := range rows {
 		if row.Path == "" {
 			continue
 		}
 		// 本轮 walk 走过这条路径 -> 文件仍然存在。
 		if _, ok := seen[filepath.Clean(row.Path)]; ok {
+			present = append(present, row.ID)
 			continue
 		}
 		// 没走过再 stat 复核一次：按根扫描时，见到的集合只覆盖当前根，
@@ -249,6 +252,12 @@ func (s *ScannerService) pruneVanishedRows(ctx context.Context, rows []vanishedR
 			stale = append(stale, row.ID)
 		}
 	}
+	// 走到过 = 这一轮确实看到过。未变化的文件在 ingest 里走快路径直接返回，
+	// 根本进不了 upsert，所以 last_seen_at 只能在这里统一刷新。
+	if err := s.touchLastSeenAt(ctx, present, seenAt); err != nil && s.log != nil {
+		s.log.Warn("refresh media last_seen_at failed",
+			zap.Int("candidates", len(present)), zap.Error(err))
+	}
 	removed, err := s.markMediaMissingByIDs(ctx, stale)
 	if err != nil {
 		return removed, err
@@ -266,6 +275,39 @@ func (s *ScannerService) pruneVanishedRows(ctx context.Context, rows []vanishedR
 		}
 	}
 	return removed, nil
+}
+
+// touchLastSeenAt 刷新本轮扫描确实走到过的媒体行的 last_seen_at。
+//
+// 为什么放在扫描收尾而不是 upsert：upsert 只处理「新建行」和「从失联恢复」
+// 两种情况，未变化的文件在 ingest 里就走快路径返回了，一次健康重扫可以做到
+// updated_at 全变、last_seen_at 一条不动。收尾阶段手里的 seen 集合是唯一
+// 「这一轮到底看到过哪些文件」的事实来源，把它映射成行 ID 再统一落库最省事。
+//
+// 只写 last_seen_at 一列，且用 UpdateColumn：它不触发 GORM 的 updated_at
+// 自动填充。updated_at 同时是缓存失效与「最近更新」排序的依据，被整轮扫描
+// 改写会让首页顺序集体抖动一次，所以刻意不动它。
+//
+// 分批提交避免整库一把写锁；这一列不参与任何排序/筛选，因此不冲媒体缓存
+// （否则每轮扫描都要把全站 media: 前缀清一遍）。
+func (s *ScannerService) touchLastSeenAt(ctx context.Context, ids []string, seenAt time.Time) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	const batch = 500
+	for i := 0; i < len(ids); i += batch {
+		end := i + batch
+		if end > len(ids) {
+			end = len(ids)
+		}
+		// 已经比本轮更晚的行（并发扫描、时钟回拨）不倒退。
+		if err := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
+			Where("id IN ? AND (last_seen_at IS NULL OR last_seen_at < ?)", ids[i:end], seenAt).
+			UpdateColumn("last_seen_at", seenAt).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *ScannerService) markMediaMissingByIDs(ctx context.Context, ids []string) (int64, error) {

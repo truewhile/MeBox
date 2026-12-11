@@ -121,6 +121,14 @@ func (a *application) start() error {
 		a.logger.Info("impossible skip segments removed", zap.Int("rows", cleaned))
 	}
 
+	// 一次性回填历史行的 last_seen_at（此前只在新建行/恢复时写入，健康重扫不刷新），
+	// 用 updated_at 作为「最后一次被看到」的近似值。失败只警告，不能挡住启动。
+	if filled, err := a.services.BackfillMediaLastSeenAt(context.Background()); err != nil {
+		a.logger.Warn("media last_seen_at backfill failed", zap.Error(err))
+	} else if filled > 0 {
+		a.logger.Info("media last_seen_at backfilled", zap.Int("media_count", filled))
+	}
+
 	if err := a.services.Auth.SeedAdmin(context.Background()); err != nil {
 		a.logger.Warn("seed admin failed", zap.Error(err))
 	}
