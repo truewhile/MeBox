@@ -5,10 +5,37 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// yearPattern extracts a 4-digit year (1900-2099).
+// yearPattern 匹配一个形似年份的 4 位数字（1900-2099）。正则只管「长得像」，
+// 不负责判断「是不是」：频道号（@sample2048）、分辨率、集数都能命中，因此每个
+// 候选值都必须再过一遍 validYear 才能当成年份使用。
 var yearPattern = regexp.MustCompile(`(?:^|[^\d])(19\d{2}|20\d{2})(?:[^\d]|$)`)
+
+// minReleaseYear 是可接受的最早发行年份，更早的数字只可能是编号。
+const minReleaseYear = 1900
+
+// validYear 判断 value 是否可能是真实发行年份。上限跟随系统时钟（当前年 + 1，
+// 容纳已定档的次年作品），不写死常量，避免过几年后把新年份误判成越界值。
+func validYear(value int) bool {
+	if value < minReleaseYear {
+		return false
+	}
+	return value <= time.Now().Year()+1
+}
+
+// findYear 返回 value 里第一个通过 validYear 的年份候选匹配，没有则返回 nil。
+// 越界候选直接跳过而不是就地报错：文件名里常有「@sample2048.2023.」这种组合，
+// 前面的频道号不能挡掉后面真正的年份。
+func findYear(value string) []string {
+	for _, m := range yearPattern.FindAllStringSubmatch(value, -1) {
+		if v, err := strconv.Atoi(m[1]); err == nil && validYear(v) {
+			return m
+		}
+	}
+	return nil
+}
 
 // noiseTokens are stripped before search.
 var noiseTokens = []string{
@@ -101,7 +128,7 @@ func CleanQuery(raw string) (title string, year int) {
 	}
 	lower := strings.ToLower(name)
 
-	if m := yearPattern.FindStringSubmatch(lower); len(m) >= 2 {
+	if m := findYear(lower); len(m) >= 2 {
 		if v, err := strconv.Atoi(m[1]); err == nil {
 			year = v
 			// Keep a positional marker: the year is not a title token, but its

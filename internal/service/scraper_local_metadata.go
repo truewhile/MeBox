@@ -41,7 +41,7 @@ func yearFromText(raw string) int {
 	if raw == "" {
 		return 0
 	}
-	matches := yearPattern.FindStringSubmatch(strings.ToLower(raw))
+	matches := findYear(strings.ToLower(raw))
 	if len(matches) < 2 {
 		return 0
 	}
