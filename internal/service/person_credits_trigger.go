@@ -7,8 +7,8 @@
 //	扫描结束       → 批量补采历史遗留的「已匹配但没有演职员」的行
 //
 // 所有后台任务都先用 context.WithoutCancel 从请求上下文里剥出值，再套自己的超时：
-// 请求被客户端取消不该中断已经开始的采集，采集也不能无限期挂着。失败一律只记
-// warn，刮削/整理/扫描的主结果不受影响。
+// 请求被客户端取消不该中断已经开始的采集，采集也不能无限期挂着。失败只记 warn 并
+// 记进退避表（person_credits_backoff.go），刮削/整理/扫描的主结果不受影响。
 package service
 
 import (
@@ -39,6 +39,9 @@ const (
 	// personBackfillTimeout 是整批补采的后台超时：200 条 × 一次详情请求，
 	// 远大于单条媒体的 60s，但必须有个上限防止后台任务永远占着限流器。
 	personBackfillTimeout = 30 * time.Minute
+	// personBackfillScanPages 限制补采候选的翻页次数：退避/冷却中的行仍占查询
+	// 名额，一部几百集的失败剧不能把整批名额吃光，同时保证查询成本有界。
+	personBackfillScanPages = 3
 	// personLocalActorsTimeout 是单条媒体「NFO 演员入库」的后台超时。
 	// 这条路径全是本地数据库写入、没有网络请求，30s 只是防呆上限。
 	personLocalActorsTimeout = 30 * time.Second
@@ -82,14 +85,28 @@ func personCreditsMediaType(seasonNum, episodeNum int, fallback string) string {
 // syncMediaCredits 同步执行「采集演职员 + 补简介」，返回采集统计与补全人数。
 //
 // 简介补全失败不回滚关系行、也不向上抛：关系行是主结果，简介是锦上添花。
+// 采集结果顺带记进退避表：失败退避、空结果冷却、采到人则清空记录。
 func (s *ScraperService) syncMediaCredits(ctx context.Context, mediaID string, tmdbID int, mediaType string) (PersonSyncResult, int, error) {
 	var empty PersonSyncResult
 	if s == nil || s.persons == nil {
 		return empty, 0, nil
 	}
+	key := personCreditsKey{tmdbID: tmdbID, mediaType: mediaType}
 	res, err := s.persons.SyncMediaCredits(ctx, mediaID, tmdbID, mediaType)
 	if err != nil {
+		retryAfter := s.credits.recordFailure(key)
+		s.log.Debug("采集媒体演职员失败，已进入退避",
+			zap.String("media_id", mediaID),
+			zap.Int("tmdb_id", tmdbID),
+			zap.Duration("retry_after", retryAfter),
+			zap.Error(err))
 		return res, 0, err
+	}
+	if res.Cast+res.Crew == 0 {
+		// 条目本身没有演职员：记一段冷却，别让补采每轮都挑中它。
+		s.recordEmptyCredits(key, mediaID, tmdbID, mediaType)
+	} else {
+		s.credits.recordSuccess(key)
 	}
 	// 46 人 × 250ms 会把后台任务拖到十几秒，只补前 20 人。
 	enriched, enrichErr := s.persons.EnrichMediaPeople(ctx, mediaID, personCreditsEnrichLimit)
@@ -100,6 +117,22 @@ func (s *ScraperService) syncMediaCredits(ctx context.Context, mediaID string, t
 			zap.Error(enrichErr))
 	}
 	return res, enriched, nil
+}
+
+// recordEmptyCredits 记「TMDb 条目没有演职员」的冷却。
+//
+// 没有可用 key 时 SyncMediaCredits 直接空返回：那既不算失败，也不代表条目为空，
+// 不能冷却——否则用户补上 key 之后这批媒体要白等一个冷却周期才轮到。
+func (s *ScraperService) recordEmptyCredits(key personCreditsKey, mediaID string, tmdbID int, mediaType string) {
+	if s.tmdb == nil || !s.tmdb.Enabled() {
+		return
+	}
+	cooldown := s.credits.recordEmpty(key)
+	s.log.Debug("TMDb 条目没有演职员，已进入冷却",
+		zap.String("media_id", mediaID),
+		zap.Int("tmdb_id", tmdbID),
+		zap.String("media_type", mediaType),
+		zap.Duration("cooldown", cooldown))
 }
 
 // runMediaCreditsSyncTask 是后台任务的执行体：跑完采集并打结构化日志。
@@ -160,6 +193,11 @@ func (s *ScraperService) scheduleMediaCreditsSyncIfMissing(ctx context.Context, 
 	helper.Go(s.log, "scraper.personCreditsIfMissing", func() {
 		taskCtx, cancel := context.WithTimeout(base, personCreditsSyncTimeout)
 		defer cancel()
+		// 这条路径由整理/重识别触发，整季几百集会走同一个 TMDb 条目：条目刚失败
+		// 或刚采到空结果时不再重复打，等冷却到期（见 person_credits_backoff.go）。
+		if !s.credits.ready(personCreditsKey{tmdbID: tmdbID, mediaType: mediaType}) {
+			return
+		}
 		existing, err := s.persons.CountMediaPeople(taskCtx, mediaID)
 		if err != nil {
 			s.log.Warn("检查媒体人员关系失败",
@@ -269,6 +307,9 @@ type mediaPeopleBackfillRow struct {
 //
 // 只做 SyncMediaCredits，不补简介：批量场景下逐人 250ms 会把一批 200 条拖成几小时。
 // 失败逐条记 warn 并继续——一条片没人不该中断整批。返回本次真正采到人的媒体条数。
+//
+// 跳过条件由 person_credits_backoff.go 提供：条目正在退避或冷却时不重复打 TMDb，
+// 并把结果（失败 / 空 / 采到人）记回去；冷却到期后这些行会重新落进候选。
 func (s *ScraperService) BackfillMediaPeople(ctx context.Context, limit, concurrency int) (int, error) {
 	if s == nil || s.persons == nil || s.repo == nil || s.repo.DB == nil {
 		return 0, nil
@@ -279,20 +320,15 @@ func (s *ScraperService) BackfillMediaPeople(ctx context.Context, limit, concurr
 	if concurrency <= 0 {
 		concurrency = personBackfillConcurrency
 	}
-	rows := make([]mediaPeopleBackfillRow, 0, limit)
-	// NOT EXISTS 而不是 LEFT JOIN：media_people 上 (media_id) 有索引，逐行探测
-	// 比先聚合再关联省内存；GORM 会给 Model(&model.Media{}) 自动补 deleted_at 条件。
-	err := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
-		Select("id, tm_db_id, season_num, episode_num").
-		Where("scrape_status = ? AND tm_db_id > 0", "matched").
-		Where("NOT EXISTS (SELECT 1 FROM media_people WHERE media_people.media_id = media.id)").
-		Order("year DESC, id ASC").
-		Limit(limit).
-		Scan(&rows).Error
+	s.credits.prune()
+	rows, skipped, err := s.missingPeopleCandidates(ctx, limit)
 	if err != nil {
-		return 0, fmt.Errorf("query media missing people: %w", err)
+		return 0, err
 	}
 	if len(rows) == 0 {
+		if skipped > 0 {
+			s.log.Debug("补采候选全部在退避/冷却中", zap.Int("skipped", skipped))
+		}
 		return 0, nil
 	}
 
@@ -302,31 +338,92 @@ func (s *ScraperService) BackfillMediaPeople(ctx context.Context, limit, concurr
 	synced := 0
 	for _, row := range rows {
 		row := row
+		mediaType := personCreditsMediaType(row.SeasonNum, row.EpisodeNum, "")
+		key := personCreditsKey{tmdbID: row.TMDbID, mediaType: mediaType}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			mediaType := personCreditsMediaType(row.SeasonNum, row.EpisodeNum, "")
+			// 抢到才发请求：候选是挑行，这里按「TMDb 条目」再去一次重。
+			// 失败/空结果会把条目按退避期占住，同一批里剩下的同一部剧直接跳过；
+			// 采到人时记录被清掉，后面的同一部剧照常写入自己的关系行。
+			if !s.credits.claim(key) {
+				mu.Lock()
+				skipped++
+				mu.Unlock()
+				return
+			}
 			res, syncErr := s.persons.SyncMediaCredits(ctx, row.ID, row.TMDbID, mediaType)
 			if syncErr != nil {
+				retryAfter := s.credits.recordFailure(key)
 				s.log.Warn("补采媒体演职员失败",
 					zap.String("media_id", row.ID),
 					zap.Int("tmdb_id", row.TMDbID),
 					zap.String("media_type", mediaType),
+					zap.Duration("retry_after", retryAfter),
 					zap.Error(syncErr))
 				return
 			}
 			if res.Cast+res.Crew == 0 {
+				s.recordEmptyCredits(key, row.ID, row.TMDbID, mediaType)
 				return
 			}
+			s.credits.recordSuccess(key)
 			mu.Lock()
 			synced++
 			mu.Unlock()
 		}()
 	}
 	wg.Wait()
+	if skipped > 0 {
+		s.log.Debug("补采候选命中退避/冷却，本轮跳过", zap.Int("skipped", skipped))
+	}
 	return synced, nil
+}
+
+// missingPeopleCandidates 取本次补采的候选行，返回候选与「因退避/冷却被跳过」的行数。
+//
+// 冷却中的行仍然占查询名额，所以按页往后翻（最多 personBackfillScanPages 页），
+// 免得一部几百集的失败剧把 limit 名额全部吃光、同一批里正常的条目被挤出去；
+// 翻页上限保证一次扫描的查询成本有界。
+//
+// 这里只做无副作用的 ready 判断；真正的占位在 BackfillMediaPeople 的 worker 里——
+// 那一刻离发请求最近，成功会立刻清掉记录，同一部剧后面的集才能接着写各自的关系行。
+func (s *ScraperService) missingPeopleCandidates(ctx context.Context, limit int) ([]mediaPeopleBackfillRow, int, error) {
+	picked := make([]mediaPeopleBackfillRow, 0, limit)
+	skipped := 0
+	for page := 0; page < personBackfillScanPages; page++ {
+		batch := make([]mediaPeopleBackfillRow, 0, limit)
+		// NOT EXISTS 而不是 LEFT JOIN：media_people 上 (media_id) 有索引，逐行探测
+		// 比先聚合再关联省内存；GORM 会给 Model(&model.Media{}) 自动补 deleted_at 条件。
+		err := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
+			Select("id, tm_db_id, season_num, episode_num").
+			Where("scrape_status = ? AND tm_db_id > 0", "matched").
+			Where("NOT EXISTS (SELECT 1 FROM media_people WHERE media_people.media_id = media.id)").
+			Order("year DESC, id ASC").
+			Limit(limit).
+			Offset(page * limit).
+			Scan(&batch).Error
+		if err != nil {
+			return nil, skipped, fmt.Errorf("query media missing people: %w", err)
+		}
+		for _, row := range batch {
+			mediaType := personCreditsMediaType(row.SeasonNum, row.EpisodeNum, "")
+			if !s.credits.ready(personCreditsKey{tmdbID: row.TMDbID, mediaType: mediaType}) {
+				skipped++
+				continue
+			}
+			picked = append(picked, row)
+			if len(picked) >= limit {
+				return picked, skipped, nil
+			}
+		}
+		if len(batch) < limit {
+			break
+		}
+	}
+	return picked, skipped, nil
 }
 
 // scheduleMediaPeopleBackfill 异步跑一次批量补采，扫描结束后调用。

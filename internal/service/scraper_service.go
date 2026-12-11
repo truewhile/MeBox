@@ -30,6 +30,10 @@ type ScraperService struct {
 	// 触发点安全空转：测试与未配置的部署不需要额外判空。
 	persons *PersonSyncService
 
+	// credits 是演职员补采的失败退避 / 空结果冷却表，按 TMDb 条目记录。
+	// 只放内存：重启后最多重打一次，见 person_credits_backoff.go 的说明。
+	credits *personCreditsBackoff
+
 	// Caches provider-chain results keyed by media kind/query/year. Per-instance
 	// so services with different provider config never share results.
 	lookupCache *scrapeLookupCache
@@ -59,6 +63,7 @@ func NewScraperService(
 		cfg: cfg, log: log, repo: repo,
 		tmdb: tmdb, bangumi: bangumi, thetvdb: thetvdb, fanart: fanart, adult: adultProvider, hub: hub,
 		lookupCache: newScrapeLookupCache(),
+		credits:     newPersonCreditsBackoff(),
 	}
 }
 
