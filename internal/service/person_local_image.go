@@ -8,26 +8,6 @@ import (
 	"time"
 )
 
-// personLocalImageRoots 是 Emby 本地人物头像（people）目录的候选位置。
-//
-// 只列标准安装位置，不写任何个人部署路径；需要指向自定义目录时用环境变量
-// MEBOX_EMBY_PEOPLE_DIR 覆盖（优先级最高）。变量而非常量：单测可以整体替换。
-var personLocalImageRoots = defaultPersonLocalImageRoots()
-
-func defaultPersonLocalImageRoots() []string {
-	roots := make([]string, 0, 5)
-	if custom := os.Getenv("MEBOX_EMBY_PEOPLE_DIR"); custom != "" {
-		roots = append(roots, custom)
-	}
-	roots = append(roots,
-		filepath.Join(`C:\ProgramData\Emby-Server\programdata\metadata\people`),
-		filepath.Join(os.Getenv("APPDATA"), "Emby-Server", "programdata", "metadata", "people"),
-		"/var/lib/emby/metadata/people",
-		"/config/metadata/people",
-	)
-	return roots
-}
-
 // personLocalImageTTL 是路径缓存的存活时间：扫描期间新增头像能在十分钟内被看到。
 const personLocalImageTTL = 10 * time.Minute
 
@@ -41,58 +21,55 @@ type personLocalImageEntry struct {
 	expiresAt time.Time
 }
 
-// PersonLocalImagePath 在 Emby 的 people 目录里找该演员的头像文件。
+// PersonLocalImagePath 在配置的本地人物头像目录里找该演员的头像文件。
 //
-// Emby 的目录结构是 people\<首字或首字母>\<演员名>-tmdb-<id>\folder.jpg|png，
-// MeBox 的人员表只有名字（大多数没有 tmdb id），所以按「名字 + -tmdb- 前缀」
-// 匹配。找不到、没权限、目录不存在都返回空串，调用方按「没有头像」处理。
-func PersonLocalImagePath(name string) string {
+// 目录约定与 Emby 的 metadata/people 一致：<root>/<首字或首字母>/<演员名>-tmdb-<id>/
+// folder.jpg|jpeg|png。rootDir 来自 media.person_avatar_dir，留空即不启用本地兜底。
+// 找不到、没权限、目录不存在都返回空串，调用方按「没有头像」处理。
+func PersonLocalImagePath(rootDir, name string) string {
+	rootDir = strings.TrimSpace(rootDir)
 	name = strings.TrimSpace(name)
-	if name == "" {
+	if rootDir == "" || name == "" {
 		return ""
 	}
+	key := rootDir + "\x00" + name
+
 	now := time.Now()
 	personLocalImageCache.mu.RLock()
-	if entry, ok := personLocalImageCache.items[name]; ok && now.Before(entry.expiresAt) {
+	if entry, ok := personLocalImageCache.items[key]; ok && now.Before(entry.expiresAt) {
 		personLocalImageCache.mu.RUnlock()
 		return entry.path
 	}
 	personLocalImageCache.mu.RUnlock()
 
-	path := findPersonLocalImage(name)
+	path := findPersonLocalImage(rootDir, name)
 
 	personLocalImageCache.mu.Lock()
 	if len(personLocalImageCache.items) > 20000 {
 		personLocalImageCache.items = make(map[string]personLocalImageEntry)
 	}
-	personLocalImageCache.items[name] = personLocalImageEntry{path: path, expiresAt: now.Add(personLocalImageTTL)}
+	personLocalImageCache.items[key] = personLocalImageEntry{path: path, expiresAt: now.Add(personLocalImageTTL)}
 	personLocalImageCache.mu.Unlock()
 	return path
 }
 
-func findPersonLocalImage(name string) string {
+func findPersonLocalImage(rootDir, name string) string {
 	for _, bucket := range personBucketCandidates(name) {
-		for _, root := range personLocalImageRoots {
-			root = strings.TrimSpace(root)
-			if root == "" {
+		dir := filepath.Join(rootDir, bucket)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		prefix := name + "-tmdb-"
+		for _, entry := range entries {
+			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
 				continue
 			}
-			dir := filepath.Join(root, bucket)
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				continue
-			}
-			prefix := name + "-tmdb-"
-			for _, entry := range entries {
-				if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
-					continue
-				}
-				abs := filepath.Join(dir, entry.Name())
-				for _, candidate := range []string{"folder.jpg", "folder.jpeg", "folder.png"} {
-					file := filepath.Join(abs, candidate)
-					if info, err := os.Stat(file); err == nil && !info.IsDir() && info.Size() > 0 {
-						return file
-					}
+			abs := filepath.Join(dir, entry.Name())
+			for _, candidate := range []string{"folder.jpg", "folder.jpeg", "folder.png"} {
+				file := filepath.Join(abs, candidate)
+				if info, err := os.Stat(file); err == nil && !info.IsDir() && info.Size() > 0 {
+					return file
 				}
 			}
 		}
@@ -100,7 +77,7 @@ func findPersonLocalImage(name string) string {
 	return ""
 }
 
-// personBucketCandidates 返回 Emby 可能用来分桶的首字符写法：原样、小写、大写。
+// personBucketCandidates 返回可能的桶名写法：原样、小写、大写。
 // 中文只有原样一种，英文 Emby 历史上既见过大写也见过小写。
 func personBucketCandidates(name string) []string {
 	runes := []rune(name)

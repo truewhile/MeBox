@@ -16,37 +16,28 @@ func TestPersonLocalImagePathFindsFolderInBucket(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	oldRoots := personLocalImageRoots
-	personLocalImageRoots = []string{root}
-	personLocalImageCache.mu.Lock()
-	personLocalImageCache.items = make(map[string]personLocalImageEntry)
-	personLocalImageCache.mu.Unlock()
-	t.Cleanup(func() {
-		personLocalImageRoots = oldRoots
-		personLocalImageCache.mu.Lock()
-		personLocalImageCache.items = make(map[string]personLocalImageEntry)
-		personLocalImageCache.mu.Unlock()
-	})
-
-	got := PersonLocalImagePath("洪天照")
+	got := PersonLocalImagePath(root, "洪天照")
 	want := filepath.Join(dir, "folder.jpg")
 	if got != want {
 		t.Fatalf("PersonLocalImagePath = %q, want %q", got, want)
 	}
-	if again := PersonLocalImagePath("洪天照"); again != want {
+	if again := PersonLocalImagePath(root, "洪天照"); again != want {
 		t.Fatalf("second call = %q, want cached %q", again, want)
 	}
 }
 
-func TestPersonLocalImagePathReturnsEmptyWhenMissing(t *testing.T) {
-	oldRoots := personLocalImageRoots
-	personLocalImageRoots = []string{t.TempDir()}
-	t.Cleanup(func() { personLocalImageRoots = oldRoots })
+func TestPersonLocalImagePathDisabledWithoutRoot(t *testing.T) {
+	if got := PersonLocalImagePath("", "洪天照"); got != "" {
+		t.Fatalf("PersonLocalImagePath with empty root = %q, want empty", got)
+	}
+}
 
-	if got := PersonLocalImagePath("不存在的人"); got != "" {
+func TestPersonLocalImagePathReturnsEmptyWhenMissing(t *testing.T) {
+	root := t.TempDir()
+	if got := PersonLocalImagePath(root, "不存在的人"); got != "" {
 		t.Fatalf("PersonLocalImagePath = %q, want empty", got)
 	}
-	if got := PersonLocalImagePath(""); got != "" {
+	if got := PersonLocalImagePath(root, ""); got != "" {
 		t.Fatalf("empty name = %q, want empty", got)
 	}
 }
