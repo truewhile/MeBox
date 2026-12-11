@@ -87,6 +87,8 @@ func (s *MediaService) ListMediaVisibleFiltered(
 		IncludeNSFW:       visibility.IncludeNSFW,
 		AllowedLibraryIDs: visibility.AllowedLibraryIDs,
 		HiddenLibraryIDs:  visibility.HiddenLibraryIDs,
+		// 默认列表只显示主段：同一部片的 cd2/Part2 归到主条目的详情里。
+		PrimaryOnly: true,
 	})
 	cacheKey := s.mediaListCacheKey(libraryID, libraryIDs, page, pageSize, filter)
 	var cached mediaListCacheValue
@@ -158,6 +160,7 @@ func (s *MediaService) groupedMediaVisibleFiltered(
 		IncludeNSFW:       visibility.IncludeNSFW,
 		AllowedLibraryIDs: visibility.AllowedLibraryIDs,
 		HiddenLibraryIDs:  visibility.HiddenLibraryIDs,
+		PrimaryOnly:       true,
 	})
 	itemsCacheKey := s.groupedItemsCacheKey(libraryID, libraryIDs, filter)
 	value, err, _ := s.groupedMediaFlight.Do(itemsCacheKey, func() (any, error) {
@@ -199,6 +202,7 @@ func (s *MediaService) listMediaVisibleForGrouping(ctx context.Context, libraryI
 		IncludeNSFW:       visibility.IncludeNSFW,
 		AllowedLibraryIDs: visibility.AllowedLibraryIDs,
 		HiddenLibraryIDs:  visibility.HiddenLibraryIDs,
+		PrimaryOnly:       true,
 	})
 	// Group before paginating so versions stay together. The search safety limit
 	// must not truncate a library listing or its reported grouped total.
@@ -284,7 +288,7 @@ func (s *MediaService) listVersionSiblings(ctx context.Context, media *model.Med
 // loadVersionSiblings 是版本分组的慢路径（可能读全库），结果由
 // listVersionSiblings 缓存。
 func (s *MediaService) loadVersionSiblings(ctx context.Context, media *model.Media, libraryIDs []string, key string) ([]model.Media, error) {
-	filter := repository.MediaQueryFilter{IncludeNSFW: true}
+	filter := repository.MediaQueryFilter{IncludeNSFW: true, PrimaryOnly: true}
 	// 成人条目按番号分组，而番号常常只存在于路径/标题里：本地 NFO 来源的分片
 	// 没有 douban_id/thetvdb_id（MetaTube 刮削出来的那几个才有）。若仍按外部
 	// ID 预先收窄候选集，同番号的其它分片会被 SQL 直接排除，表现就是库里折叠

@@ -288,7 +288,20 @@ func mediaUpsertUpdates(existing, incoming model.Media, reclaimLibrary bool) map
 	addMediaArtworkUpdates(updates, existing, incoming)
 	addMediaPlacementUpdates(updates, existing, incoming, reclaimLibrary)
 	addMediaSTRMUpdate(updates, existing, incoming)
+	addMediaPartUpdates(updates, existing, incoming)
 	return updates
+}
+
+// addMediaPartUpdates 刷新多段归组字段。
+//
+// 刻意不写 is_primary：主段由扫描收尾的归组（reconcileMediaParts）统一判定，
+// 单条 upsert 时还不知道同一组里最小序号是多少。这里只落 PartGroup /
+// PartIndex，避免「扫描中途把主段和分段都写成主段」这种抖动。
+func addMediaPartUpdates(updates map[string]any, existing, incoming model.Media) {
+	setIfChanged(updates, "part_group", existing.PartGroup, incoming.PartGroup)
+	if incoming.PartIndex > 0 {
+		setIfChanged(updates, "part_index", existing.PartIndex, incoming.PartIndex)
+	}
 }
 
 func addMediaFileScanUpdates(updates map[string]any, existing, incoming model.Media) {

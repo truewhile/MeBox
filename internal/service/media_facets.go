@@ -22,6 +22,8 @@ func libraryFilterFrom(visibility MediaVisibility, filters MediaListFilters) rep
 		IncludeNSFW:       visibility.IncludeNSFW,
 		AllowedLibraryIDs: visibility.AllowedLibraryIDs,
 		HiddenLibraryIDs:  visibility.HiddenLibraryIDs,
+		// 分段不是独立条目：筛选面板与「随便看看」都只看主段。
+		PrimaryOnly: true,
 	})
 }
 
