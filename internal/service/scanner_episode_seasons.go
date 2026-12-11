@@ -8,10 +8,14 @@
 // 磁盘路径（Season 文件夹与 SxxEyy）是本地事实，因此扫描收尾时按路径回正
 // season_num。只认路径里显式写出的季号：没有季标记（例如只有「第 5 集」）的
 // 文件保持原值，避免把特典 / 无季目录误改。
+//
+// 例外是明显不可能的季号（> maxPlausibleSeason）：路径解析不出季号时无法判断
+// 正确值，但这种值必是脏数据，归零表示「未识别」，否则脏值永远修不掉。
 package service
 
 import (
 	"context"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,6 +24,11 @@ import (
 
 	"github.com/truewhile/MeBox/internal/model"
 )
+
+// maxPlausibleSeason 是季号的合理上限：现实中的剧集不存在 50 季以上
+// （长寿剧如《辛普森一家》也只到 30 多季），库里出现更大的值必为刮削写偏
+// 或导入产生的脏值。
+const maxPlausibleSeason = 50
 
 var (
 	// seasonFolderRE 匹配「Season 01 / Season 1」这种季文件夹。
@@ -72,9 +81,17 @@ func (s *ScannerService) reconcileEpisodeSeasons(ctx context.Context, lib *model
 
 	// 同季的行合并成一次 UPDATE，避免几千行时逐行提交。
 	idsBySeason := map[int][]string{}
+	// 路径解析不出季号、但季号明显不可能是真的行：无法回正，只能归零。
+	var implausible []row
 	for _, r := range rows {
 		season, ok := explicitSeasonFromPath(r.Path)
-		if !ok || season <= 0 || season == r.SeasonNum {
+		if !ok {
+			if r.SeasonNum > maxPlausibleSeason {
+				implausible = append(implausible, r)
+			}
+			continue
+		}
+		if season <= 0 || season == r.SeasonNum {
 			continue
 		}
 		idsBySeason[season] = append(idsBySeason[season], r.ID)
@@ -101,6 +118,34 @@ func (s *ScannerService) reconcileEpisodeSeasons(ctx context.Context, lib *model
 			changed += int(res.RowsAffected)
 		}
 	}
+
+	// 归零用 UpdateColumn：不刷新 updated_at，下游不必因时间戳变化重新索引。
+	// 逐行执行（脏行通常只有个位数），幂等：归零后不再命中上面的阈值判定。
+	for _, r := range implausible {
+		res := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
+			Where("id = ?", r.ID).
+			UpdateColumn("season_num", 0)
+		if res.Error != nil {
+			if s.log != nil {
+				s.log.Warn("reconcile episode seasons: zero implausible season failed",
+					zap.String("media_id", r.ID), zap.Error(res.Error))
+			}
+			continue
+		}
+		if res.RowsAffected == 0 {
+			continue
+		}
+		changed += int(res.RowsAffected)
+		if s.log != nil {
+			// 不打完整路径：只给 basename，避免日志外泄库目录结构。
+			s.log.Info("reconciled implausible season",
+				zap.String("media_id", r.ID),
+				zap.Int("from", r.SeasonNum),
+				zap.Int("to", 0),
+				zap.String("file", filepath.Base(r.Path)))
+		}
+	}
+
 	if changed > 0 && s.log != nil {
 		s.log.Info("reconciled episode seasons from path",
 			zap.String("library_id", lib.ID), zap.Int("changed", changed))
