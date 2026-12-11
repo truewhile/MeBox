@@ -280,12 +280,23 @@ func (s *ScraperService) BackfillMediaPeople(ctx context.Context, limit, concurr
 		concurrency = personBackfillConcurrency
 	}
 	rows := make([]mediaPeopleBackfillRow, 0, limit)
-	// NOT EXISTS 而不是 LEFT JOIN：media_people 上 (media_id) 有索引，逐行探测
-	// 比先聚合再关联省内存；GORM 会给 Model(&model.Media{}) 自动补 deleted_at 条件。
+	// 候选判定不能用「media_people 里有没有行」：NFO 入库会先写一批 cast 关系
+	// （persons.source='local'、tmdb_person_id 为空），这条媒体就会因为「已有
+	// 关系行」被永久排除，TMDb credits 一次都跑不到——没有 crew、没有人绑到
+	// TMDb、也没有头像，而且之后每次扫描都不会再被选中。
+	//
+	// 所以判定改成「没有任何一行绑到 TMDb 来源的人员」：只有 TMDb 采集（credits
+	// 或收养）写过关系才算采过。NOT EXISTS 子查询里先用 media_people(media_id)
+	// 索引探测该媒体的关系行，再按 persons 主键 JOIN，不对 persons / media_people
+	// 做全表扫描；写成 `person_id IN (SELECT ...)` 会让 SQLite 走逐行子查询。
 	err := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
 		Select("id, tm_db_id, season_num, episode_num").
 		Where("scrape_status = ? AND tm_db_id > 0", "matched").
-		Where("NOT EXISTS (SELECT 1 FROM media_people WHERE media_people.media_id = media.id)").
+		Where(`NOT EXISTS (
+			SELECT 1 FROM media_people AS mp
+			JOIN persons AS p ON p.id = mp.person_id
+			WHERE mp.media_id = media.id AND p.source = ?
+		)`, model.PersonSourceTMDB).
 		Order("year DESC, id ASC").
 		Limit(limit).
 		Scan(&rows).Error

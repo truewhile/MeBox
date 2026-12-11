@@ -20,14 +20,18 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/truewhile/MeBox/internal/model"
+	"github.com/truewhile/MeBox/internal/repository"
 )
 
 // SyncLocalPeople 把一条媒体 NFO 里的演员写进 persons / media_people。
 //
 // actors 是 NFO <actor> 的原样列表（Name 是演员名，Role 是角色名，都可能为空）。
 // 写入规则：
-//   - 姓名精确匹配已有人员行就复用（TMDb 采过的姜武、之前 NFO 灌过的姜武都算），
-//     没命中才新建一行 source='local'、tmdb_person_id 为 NULL 的本地人员；
+//   - NFO 带 <tmdbid> 时先按 TMDb id 查重，再把「按姓名命中或新建」的本地行认领
+//     到这个 id，并把 <thumb> 写进 profile_url（见 localPersonForActor）；
+//   - 没有 <tmdbid> 时按姓名精确匹配已有人员行就复用（TMDb 采过的姜武、之前 NFO
+//     灌过的姜武都算），没命中才新建一行 source='local'、tmdb_person_id 为 NULL
+//     的本地人员；
 //   - 关系行按 (media_id, person_id, kind=cast, job 为空) 幂等 upsert，
 //     Role 走中文优先合并：旧值有中文、新值（NFO 里只写了英文别名）是英文时
 //     保留旧值，重扫不会把中文角色名换成英文；
@@ -69,7 +73,7 @@ func (s *PersonSyncService) SyncLocalPeople(ctx context.Context, mediaID string,
 		}
 		seen[name] = struct{}{}
 
-		person, err := s.localPersonByName(ctx, name)
+		person, err := s.localPersonForActor(ctx, actor)
 		if err != nil {
 			return res, err
 		}
@@ -231,6 +235,110 @@ func (s *PersonSyncService) localPersonByName(ctx context.Context, name string) 
 		return nil, fmt.Errorf("create local person %q: %w", name, err)
 	}
 	return created, nil
+}
+
+// localPersonForActor 取（或建）一位 NFO 演员对应的人员行，并尽量绑上 NFO 里的
+// <tmdbid> 与 <thumb>。
+//
+// 没有 <tmdbid> 的老 NFO 走原来那条纯按姓名的路径，行为完全不变。带 <tmdbid>
+// 时分三种情况：
+//   - 这个 TMDb id 已经有行（上次 NFO 认领的、或 TMDb 采集写入的）→ 直接复用，
+//     NFO 的数据不覆盖它；
+//   - 名字命中一行「已绑到别的 TMDb id」的本地行 → 可能是同名不同人，不动它，
+//     退化为按姓名复用（与老行为一致）；
+//   - 其余情况 → 认领到这个 id 并写入头像。
+//
+// 认领失败（唯一索引被别的行占用、写库报错）不覆盖任何既有绑定，记 debug 后退化
+// 为本地人员，绝不中断整批入库。
+func (s *PersonSyncService) localPersonForActor(ctx context.Context, actor nfoActor) (*model.Person, error) {
+	name := strings.TrimSpace(actor.Name)
+	tmdbID := int64(actor.TMDbID)
+	if tmdbID <= 0 {
+		return s.localPersonByName(ctx, name)
+	}
+	owner, err := s.repo.GetPersonByTMDBID(ctx, tmdbID)
+	if err != nil {
+		return nil, err
+	}
+	if owner != nil {
+		return owner, nil
+	}
+	local, err := s.repo.FindPersonByNameExact(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("find person by name %q: %w", name, err)
+	}
+	switch {
+	case local == nil:
+		if local, err = s.repo.CreateLocalPerson(ctx, name); err != nil {
+			return nil, err
+		}
+	case local.TMDBPersonID > 0:
+		s.log.Debug("NFO 演员同名但已绑定其他 TMDb id，保留原行",
+			zap.String("person_id", local.ID),
+			zap.Int64("existing_tmdb_person_id", local.TMDBPersonID),
+			zap.Int64("nfo_tmdb_person_id", tmdbID))
+		return local, nil
+	}
+	adopted, err := s.adoptActorToTMDB(ctx, local, tmdbID, actor.Thumb)
+	if err != nil {
+		s.log.Debug("NFO 演员认领 TMDb id 失败，退化为本地人员",
+			zap.String("person_id", local.ID),
+			zap.Int64("tmdb_person_id", tmdbID),
+			zap.Error(err))
+		return local, nil
+	}
+	return adopted, nil
+}
+
+// adoptActorToTMDB 把一行 NFO 建的人员认领到 <tmdbid>，并写入 <thumb> 头像。
+//
+// source 刻意保持 local：这行仍然是「NFO 建的行」，只是补上了身份与头像。
+// 补采候选（BackfillMediaPeople）要求「没有任何一行 source='tmdb'」，把 source
+// 改成 tmdb 会让还没跑过 TMDb credits 的媒体被当成「已采过」而永远拿不到 crew；
+// 等 TMDb credits 真正跑完、写入了 source='tmdb' 的 crew 关系，那部片才落选。
+//
+// 头像只在 NFO 给了 <thumb> 时写；没给就保留旧值，避免重扫把已有头像清空。
+func (s *PersonSyncService) adoptActorToTMDB(ctx context.Context, local *model.Person, tmdbID int64, thumb string) (*model.Person, error) {
+	profileURL := s.actorProfileURL(thumb)
+	if profileURL == "" {
+		profileURL = strings.TrimSpace(local.ProfileURL)
+	}
+	patch := repository.PersonAdoptPatch{
+		TMDBPersonID: tmdbID,
+		Source:       model.PersonSourceLocal,
+		Name:         local.Name,
+		OriginalName: local.OriginalName,
+		ProfileURL:   profileURL,
+		Overview:     local.Overview,
+		KnownFor:     local.KnownFor,
+		Gender:       local.Gender,
+		Popularity:   local.Popularity,
+	}
+	stored, err := s.repo.AdoptPersonTMDBID(ctx, local.ID, patch)
+	if err != nil {
+		return nil, fmt.Errorf("adopt nfo person %s -> tmdb %d: %w", local.ID, tmdbID, err)
+	}
+	return stored, nil
+}
+
+// actorProfileURL 把 NFO <thumb> 归一成可直接下发的头像地址。
+//
+// 完整 http(s) 地址原样使用；TMDb 的 /abc.jpg 相对路径按仓库既有规则拼图片前缀
+// （TMDbProvider.ProfileImageURL）；其他相对路径（例如 ./actor.jpg，指向 NFO
+// 同目录的本地图片）无法直接下发，留空交给 TMDb 详情补全。
+func (s *PersonSyncService) actorProfileURL(thumb string) string {
+	thumb = strings.TrimSpace(thumb)
+	if thumb == "" {
+		return ""
+	}
+	lower := strings.ToLower(thumb)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return thumb
+	}
+	if s.tmdb != nil {
+		return strings.TrimSpace(s.tmdb.ProfileImageURL(thumb))
+	}
+	return ""
 }
 
 // upsertLocalCastRelation 写一条 cast 关系行，角色名走中文优先合并并记进 keep。
