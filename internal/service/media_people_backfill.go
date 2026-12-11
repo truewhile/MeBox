@@ -10,6 +10,9 @@ import (
 	"strings"
 
 	"go.uber.org/zap"
+	"gorm.io/gorm"
+
+	"github.com/truewhile/MeBox/internal/model"
 )
 
 const mediaPeopleTMDBBackfillSettingKey = "media.media_people_tmdb_backfill_done"
@@ -26,13 +29,11 @@ func (c *Container) BackfillMediaPersonTMDBIDs(ctx context.Context) (int, error)
 		}
 	}
 
-	res := c.Repo.DB.WithContext(ctx).Exec(`
-		UPDATE media_people
-		   SET tmdb_person_id = (
-		       SELECT p.tmdb_person_id FROM persons p WHERE p.id = media_people.person_id
-		   )
-		 WHERE (tmdb_person_id IS NULL OR tmdb_person_id = 0)
-		   AND person_id IN (SELECT id FROM persons WHERE tmdb_person_id > 0)`)
+	res := c.Repo.DB.WithContext(ctx).Model(&model.MediaPerson{}).
+		Where("tmdb_person_id IS NULL OR tmdb_person_id = 0").
+		Where("person_id IN (SELECT id FROM persons WHERE tmdb_person_id > 0)").
+		Update("tmdb_person_id", gorm.Expr(
+			"(SELECT p.tmdb_person_id FROM persons p WHERE p.id = media_people.person_id)"))
 	if res.Error != nil {
 		return 0, res.Error
 	}
