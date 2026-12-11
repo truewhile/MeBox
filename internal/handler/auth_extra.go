@@ -9,6 +9,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 
 	"github.com/truewhile/MeBox/internal/middleware"
 	"github.com/truewhile/MeBox/internal/service"
@@ -35,11 +36,29 @@ func refreshHandler(svc *service.Container) gin.HandlerFunc {
 	}
 }
 
-// logoutHandler is a deliberate no-op (we use stateless JWT). It exists
-// so the Vue frontend's logout button gets a 200 instead of 404.
-func logoutHandler(_ *service.Container) gin.HandlerFunc {
+// logoutHandler 撤销当前登录会话并清掉浏览器 cookie。
+//
+// 访问令牌带 sid 时只撤销这一次登录（其他设备 / 其他浏览器的会话保留）；
+// 历史令牌没有 sid，退回「撤销该用户全部刷新令牌与会话」的旧口径。
+// 撤销失败只记日志，仍然返回 204：登出必须让客户端能离开。
+func logoutHandler(svc *service.Container) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		clearAccessTokenCookie(c)
+		if svc != nil && svc.Auth != nil {
+			userID := c.GetString(middleware.CtxUserID)
+			sessionID := c.GetString(middleware.CtxAuthSessionID)
+			if userID != "" {
+				var err error
+				if sessionID != "" {
+					err = svc.Auth.LogoutSession(c.Request.Context(), userID, sessionID)
+				} else {
+					err = svc.Auth.Logout(c.Request.Context(), userID)
+				}
+				if err != nil && svc.Log != nil {
+					svc.Log.Warn("logout revoke failed", zap.String("user_id", userID), zap.Error(err))
+				}
+			}
+		}
 		c.Status(http.StatusNoContent)
 	}
 }

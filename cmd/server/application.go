@@ -121,6 +121,15 @@ func (a *application) start() error {
 		a.logger.Info("impossible skip segments removed", zap.Int("rows", cleaned))
 	}
 
+	// 一次性把历史刷新令牌绑定到补建的认证会话：老版本网页登录不建会话，
+	// 刷新令牌的 auth_session_id 一直为空，导致无法按会话批量登出 / 审计。
+	// 只补会话行、不删令牌，幂等（setting 标记）。
+	if bound, err := a.services.BackfillRefreshTokenAuthSessions(context.Background()); err != nil {
+		a.logger.Warn("refresh token auth session backfill failed", zap.Error(err))
+	} else if bound > 0 {
+		a.logger.Info("refresh tokens bound to auth sessions", zap.Int("token_count", bound))
+	}
+
 	if err := a.services.Auth.SeedAdmin(context.Background()); err != nil {
 		a.logger.Warn("seed admin failed", zap.Error(err))
 	}

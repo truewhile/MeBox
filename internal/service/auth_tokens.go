@@ -118,3 +118,39 @@ func (s *AuthService) Logout(ctx context.Context, userID string) error {
 	}
 	return nil
 }
+
+// LogoutSession 撤销一次登录会话及其名下全部刷新令牌，同账号的其他设备 /
+// 其他标签页不受影响。
+//
+// sessionID 来自访问令牌的 sid；校验会话属于该用户后才撤销，避免拿别人的
+// 会话 ID 登出他人。会话不存在 / 已撤销 / 已过期时按幂等成功处理（重复
+// 登出不该报错）。
+func (s *AuthService) LogoutSession(ctx context.Context, userID, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	sessions := s.sessionService()
+	if sessions == nil {
+		// 没有会话服务可用时退回「撤销该用户全部令牌」的旧行为，绝不放行。
+		return s.Logout(ctx, userID)
+	}
+	if _, err := sessions.Validate(ctx, sessionID, strings.TrimSpace(userID)); err != nil {
+		switch {
+		case errors.Is(err, ErrAuthSessionRequired),
+			errors.Is(err, ErrAuthSessionRevoked),
+			errors.Is(err, ErrAuthSessionExpired):
+			return nil
+		default:
+			return err
+		}
+	}
+	if err := sessions.Revoke(ctx, sessionID); err != nil {
+		return err
+	}
+	// 内存复用表按会话清理：否则登出后宽限期内旧刷新令牌仍能换回一对令牌。
+	if s.tokenSvc != nil {
+		s.tokenSvc.forgetRotationsForSession(sessionID)
+	}
+	return nil
+}
