@@ -41,11 +41,11 @@ func TestGetMediaHandlerReturnsParts(t *testing.T) {
 	if err := repos.Library.Create(t.Context(), &lib); err != nil {
 		t.Fatalf("create library: %v", err)
 	}
-	const group = "fc2-1249328/fc2-1249328"
+	const group = "show-1001/show-1001"
 	rows := []model.Media{
-		{Base: model.Base{ID: "part-1"}, LibraryID: lib.ID, Title: "FC2-1249328", Path: "/media/movies/FC2-1249328/FC2-1249328.strm", PartGroup: group, PartIndex: 1},
-		{Base: model.Base{ID: "part-2"}, LibraryID: lib.ID, Title: "FC2-1249328", Path: "/media/movies/FC2-1249328/FC2-1249328-cd2.strm", PartGroup: group, PartIndex: 2, IsPrimary: true},
-		{Base: model.Base{ID: "part-3"}, LibraryID: lib.ID, Title: "FC2-1249328", Path: "/media/movies/FC2-1249328/FC2-1249328-cd3.strm", PartGroup: group, PartIndex: 3, IsPrimary: true},
+		{Base: model.Base{ID: "part-1"}, LibraryID: lib.ID, Title: "SHOW-1001", Path: "/media/movies/SHOW-1001/SHOW-1001.strm", PartGroup: group, PartIndex: 1},
+		{Base: model.Base{ID: "part-2"}, LibraryID: lib.ID, Title: "SHOW-1001", Path: "/media/movies/SHOW-1001/SHOW-1001-cd2.strm", PartGroup: group, PartIndex: 2, IsPrimary: true},
+		{Base: model.Base{ID: "part-3"}, LibraryID: lib.ID, Title: "SHOW-1001", Path: "/media/movies/SHOW-1001/SHOW-1001-cd3.strm", PartGroup: group, PartIndex: 3, IsPrimary: true},
 	}
 	for i := range rows {
 		if err := db.Create(&rows[i]).Error; err != nil {

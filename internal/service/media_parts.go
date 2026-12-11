@@ -1,6 +1,6 @@
 // Package service — 多段合并（cd2 / Part2 / disc3 …）。
 //
-// 同一个影片被拆成多个文件时（FC2-1249328-cd2.strm、Movie Part2.mkv …），
+// 同一个影片被拆成多个文件时（SHOW-1001-cd2.strm、Movie Part2.mkv …），
 // 扫描器会把它们各自落成一条 media 行，列表里就会出现「同一部片几条」，
 // 库条目数比 Emby 多。这里的做法是：
 //

@@ -17,8 +17,8 @@ func TestSplitMediaPartName(t *testing.T) {
 		wantBase  string
 		wantIndex int
 	}{
-		{"FC2-1249328-cd2.strm", "FC2-1249328", 2},
-		{"FC2-1249328-CD2.strm", "FC2-1249328", 2},
+		{"SHOW-1001-cd2.strm", "SHOW-1001", 2},
+		{"SHOW-1001-CD2.strm", "SHOW-1001", 2},
 		{"Movie-cd-2.mkv", "Movie", 2},
 		{"Movie-disc3.mkv", "Movie", 3},
 		{"Movie-part2.mkv", "Movie", 2},
@@ -46,9 +46,9 @@ func TestSplitMediaPartName(t *testing.T) {
 func TestComputeMediaPartUpdatesPicksLowestIndexAsPrimary(t *testing.T) {
 	lib := &model.Library{Base: model.Base{ID: "lib-1"}, Path: "/media/movies"}
 	rows := []repository.MediaPartRow{
-		{ID: "m-main", Path: filepath.FromSlash("/media/movies/FC2-1249328/FC2-1249328.strm"), RelativePath: filepath.FromSlash("FC2-1249328/FC2-1249328.strm")},
-		{ID: "m-cd2", Path: filepath.FromSlash("/media/movies/FC2-1249328/FC2-1249328-cd2.strm"), RelativePath: filepath.FromSlash("FC2-1249328/FC2-1249328-cd2.strm")},
-		{ID: "m-cd3", Path: filepath.FromSlash("/media/movies/FC2-1249328/FC2-1249328-cd3.strm"), RelativePath: filepath.FromSlash("FC2-1249328/FC2-1249328-cd3.strm")},
+		{ID: "m-main", Path: filepath.FromSlash("/media/movies/SHOW-1001/SHOW-1001.strm"), RelativePath: filepath.FromSlash("SHOW-1001/SHOW-1001.strm")},
+		{ID: "m-cd2", Path: filepath.FromSlash("/media/movies/SHOW-1001/SHOW-1001-cd2.strm"), RelativePath: filepath.FromSlash("SHOW-1001/SHOW-1001-cd2.strm")},
+		{ID: "m-cd3", Path: filepath.FromSlash("/media/movies/SHOW-1001/SHOW-1001-cd3.strm"), RelativePath: filepath.FromSlash("SHOW-1001/SHOW-1001-cd3.strm")},
 		{ID: "m-other", Path: filepath.FromSlash("/media/movies/Other/Other.strm"), RelativePath: filepath.FromSlash("Other/Other.strm")},
 	}
 
@@ -61,7 +61,7 @@ func TestComputeMediaPartUpdatesPicksLowestIndexAsPrimary(t *testing.T) {
 		t.Fatalf("updates = %d, want 4 (每一行都要拿到组键/段号)", len(byID))
 	}
 	main := byID["m-main"]
-	wantGroup := "fc2-1249328/fc2-1249328"
+	wantGroup := "show-1001/show-1001"
 	if main.PartGroup != wantGroup {
 		t.Fatalf("main part group = %q, want %q", main.PartGroup, wantGroup)
 	}
@@ -115,11 +115,11 @@ func TestScanLibraryGroupsMediaParts(t *testing.T) {
 	if err := repos.Library.Create(t.Context(), &lib); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(root, "FC2-1249328")
+	dir := filepath.Join(root, "SHOW-1001")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"FC2-1249328.strm", "FC2-1249328-cd2.strm", "FC2-1249328-cd3.strm"} {
+	for _, name := range []string{"SHOW-1001.strm", "SHOW-1001-cd2.strm", "SHOW-1001-cd3.strm"} {
 		file := filepath.Join(dir, name)
 		if err := os.WriteFile(file, []byte("http://example.invalid/"+name), 0o644); err != nil {
 			t.Fatal(err)
@@ -161,8 +161,8 @@ func TestScanLibraryGroupsMediaParts(t *testing.T) {
 	if !indexes[1] || !indexes[2] || !indexes[3] {
 		t.Fatalf("part indexes = %v, want 1/2/3", indexes)
 	}
-	if !strings.EqualFold(group, "fc2-1249328/fc2-1249328") {
-		t.Fatalf("group = %q, want fc2-1249328/fc2-1249328", group)
+	if !strings.EqualFold(group, "show-1001/show-1001") {
+		t.Fatalf("group = %q, want show-1001/show-1001", group)
 	}
 
 	// 列表/计数口径：只认主段。
