@@ -15,6 +15,13 @@ import (
 // 留足余量的同时不能让一个坏源把工作协程永久占住。
 const ffprobeFullTimeout = 60 * time.Second
 
+// ErrFFprobeUnavailable 表示本机解析不到 ffprobe 二进制（全量探测只认 ffprobe，
+// 没有 ffmpeg 兜底）。它描述的是「整台机器的探测能力缺失」，不是「这一部片子
+// 探不了」——调用方据此跳过落库，否则全库每部片子都会往 media_probes 里写一条
+// 内容完全相同的失败行（生产库实测：14000 条媒体的技术字段全空，缓存表里只有
+// 4 行同样的「能力缺失」记录，跨了 12 天）。
+var ErrFFprobeUnavailable = errors.New("ffprobe unavailable")
+
 // ProbeInput 是喂给 ffprobe 的输入：本地文件给路径，STRM / 云盘给已解析的最终
 // 直链加绑定请求头。解析由调用方负责（复用播放链路的换链逻辑），否则会踩到
 // 115 CDN 的防盗链 403。
@@ -127,7 +134,7 @@ func (f *FFprobeService) ProbeFull(ctx context.Context, input ProbeInput) (*Full
 
 	bin, err := resolveLocalExecutable(f.cfg.App.FFprobePath, "ffprobe")
 	if err != nil {
-		return nil, fmt.Errorf("ffprobe unavailable: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrFFprobeUnavailable, err)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, ffprobeFullTimeout)
 	defer cancel()

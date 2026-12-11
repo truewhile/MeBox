@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +53,14 @@ func (s *stubProber) lastInput() ProbeInput {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.last
+}
+
+// setOutcome 在多次探测之间换掉探测结果：用来验证「先失败、后恢复」。
+func (s *stubProber) setOutcome(result *FullProbeResult, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.result = result
+	s.err = err
 }
 
 func chapterProbeResult() *FullProbeResult {
@@ -304,5 +313,125 @@ func TestMediaProbeSignatureHidesPlayTargetAndTracksFileChanges(t *testing.T) {
 	}
 	if strmSig == "" {
 		t.Fatal("strm signature must not be empty")
+	}
+}
+
+// errFFprobeMissing 复现生产环境的那条错误：本机既没有 ffprobe 也没有 ffmpeg。
+func errFFprobeMissing() error {
+	return fmt.Errorf("%w: %w", ErrFFprobeUnavailable,
+		errors.New("ffprobe not found in PATH or common local app directories"))
+}
+
+func countProbeRows(t *testing.T, repos *repository.Container) int64 {
+	t.Helper()
+	var count int64
+	if err := repos.DB.Model(&model.MediaProbe{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// ffprobe 不可用时不能往 media_probes 里写失败行：这台机器上的每部片子都会
+// 得到一条内容完全相同的记录，缓存表会被冲成一片空行，而库里没有任何一部片子
+// 因此拿到时长或编码信息。
+func TestMediaProbeCapabilityMissingWritesNoFailureRow(t *testing.T) {
+	svc, repos, m := newProbeFixture(t)
+	prober := &stubProber{err: errFFprobeMissing()}
+	svc.probe = prober
+
+	svc.run(context.Background(), m)
+
+	if got := prober.callCount(); got != 1 {
+		t.Fatalf("probe calls = %d, want 1", got)
+	}
+	if got := countProbeRows(t, repos); got != 0 {
+		t.Fatalf("media_probes rows = %d, want 0 when ffprobe is missing", got)
+	}
+	if row, err := repos.MediaProbe.Get(t.Context(), m.ID); err != nil {
+		t.Fatal(err)
+	} else if row != nil {
+		t.Fatalf("capability failure must not create a per-media row: %#v", row)
+	}
+}
+
+// 能力可用时照旧写探测结果（降级不能把正常路径也一起关掉）。
+func TestMediaProbeCapabilityAvailableRecordsProbe(t *testing.T) {
+	svc, repos, m := newProbeFixture(t)
+	prober := &stubProber{result: chapterProbeResult()}
+	svc.probe = prober
+
+	if !svc.EnsureAsync(m) {
+		t.Fatal("EnsureAsync should enqueue a probe while ffprobe is available")
+	}
+	// 等后台探测跑完（release 在所有落库之后），再去读库：避免在写事务还没结束
+	// 时用同一个内存库做轮询读。
+	waitForCondition(t, 5*time.Second, func() bool {
+		svc.mu.Lock()
+		_, running := svc.inFlight[m.ID]
+		svc.mu.Unlock()
+		return !running && prober.callCount() == 1
+	})
+
+	row, err := repos.MediaProbe.Get(t.Context(), m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row == nil || row.Container != "matroska,webm" || row.DurationSec != 1451 || row.LastError != "" {
+		t.Fatalf("probe row = %#v", row)
+	}
+}
+
+// 能力缺失记下来之后，同一次运行里不再为任何一部片子重试：逐条重试既拿不到
+// 结果，也是「每次播放都写一条失败行」的根源。
+func TestMediaProbeCapabilityMissingNotRetriedWithinRun(t *testing.T) {
+	svc, repos, m := newProbeFixture(t)
+	prober := &stubProber{err: errFFprobeMissing()}
+	svc.probe = prober
+
+	svc.run(context.Background(), m)
+	svc.run(context.Background(), m)
+	if svc.EnsureAsync(m) {
+		t.Fatal("EnsureAsync must not queue a probe while ffprobe is missing")
+	}
+
+	if got := prober.callCount(); got != 1 {
+		t.Fatalf("probe calls = %d, want 1 (a capability outage must not be retried per item)", got)
+	}
+	if got := countProbeRows(t, repos); got != 0 {
+		t.Fatalf("media_probes rows = %d, want 0", got)
+	}
+}
+
+// 装上 ffprobe 之后必须能重新采集：失败标记只是「这段时间不采集」，不是永久
+// 放弃。复核间隔到了就放行一次试探。
+func TestMediaProbeResumesAfterCapabilityReturns(t *testing.T) {
+	svc, repos, m := newProbeFixture(t)
+	svc.capabilityRecheck = time.Millisecond
+	prober := &stubProber{err: errFFprobeMissing()}
+	svc.probe = prober
+
+	svc.run(context.Background(), m)
+	if got := countProbeRows(t, repos); got != 0 {
+		t.Fatalf("media_probes rows = %d, want 0 while ffprobe is missing", got)
+	}
+
+	// ffprobe 装好了：复核间隔过去之后重新探测，结果照常落库。
+	prober.setOutcome(chapterProbeResult(), nil)
+	time.Sleep(5 * time.Millisecond)
+	svc.run(context.Background(), m)
+
+	row, err := repos.MediaProbe.Get(t.Context(), m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row == nil || row.DurationSec != 1451 || row.LastError != "" {
+		t.Fatalf("probe row after recovery = %#v, want a full probe", row)
+	}
+	if got := prober.callCount(); got != 2 {
+		t.Fatalf("probe calls = %d, want 2 (one outage attempt + one after recovery)", got)
+	}
+	// 恢复之后能力标记要清掉，否则下一次真的缺失就再也不记日志了。
+	if !svc.capabilityReady() {
+		t.Fatal("capability must be reported ready right after a successful probe")
 	}
 }
