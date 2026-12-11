@@ -12,20 +12,20 @@ import (
 func TestReconcileEpisodeSeasonsFixesDriftedSeason(t *testing.T) {
 	sc, repos := newScannerTestEnv(t)
 	root := t.TempDir()
-	lib := model.Library{Name: "国漫", Path: root, Type: "anime", Enabled: true}
+	lib := model.Library{Name: "剧集", Path: root, Type: "anime", Enabled: true}
 	if err := repos.Library.Create(t.Context(), &lib); err != nil {
 		t.Fatal(err)
 	}
 
-	drifted := filepath.Join(root, "沧元图 (2023)", "Season 1", "沧元图 - S01E93 - 第 93 集.strm")
-	sameSeason := filepath.Join(root, "沧元图 (2023)", "Season 1", "沧元图 - S01E76 - 第 76 集.strm")
-	multiSeason := filepath.Join(root, "诛仙 (2022)", "Season 4", "诛仙 - S04E01 - 第 1 集.strm")
+	drifted := filepath.Join(root, "示例番剧 (2023)", "Season 1", "示例番剧 - S01E93 - 第 93 集.strm")
+	sameSeason := filepath.Join(root, "示例番剧 (2023)", "Season 1", "示例番剧 - S01E76 - 第 76 集.strm")
+	multiSeason := filepath.Join(root, "另一部剧 (2022)", "Season 4", "另一部剧 - S04E01 - 第 1 集.strm")
 	noSeasonInfo := filepath.Join(root, "无季目录剧", "第 5 集.strm")
 
 	rows := []model.Media{
-		{Base: model.Base{ID: "drifted"}, LibraryID: lib.ID, Title: "沧元图", Path: drifted, SeasonNum: 3, EpisodeNum: 93},
-		{Base: model.Base{ID: "same"}, LibraryID: lib.ID, Title: "沧元图", Path: sameSeason, SeasonNum: 1, EpisodeNum: 76},
-		{Base: model.Base{ID: "multi"}, LibraryID: lib.ID, Title: "诛仙", Path: multiSeason, SeasonNum: 4, EpisodeNum: 1},
+		{Base: model.Base{ID: "drifted"}, LibraryID: lib.ID, Title: "示例番剧", Path: drifted, SeasonNum: 3, EpisodeNum: 93},
+		{Base: model.Base{ID: "same"}, LibraryID: lib.ID, Title: "示例番剧", Path: sameSeason, SeasonNum: 1, EpisodeNum: 76},
+		{Base: model.Base{ID: "multi"}, LibraryID: lib.ID, Title: "另一部剧", Path: multiSeason, SeasonNum: 4, EpisodeNum: 1},
 		{Base: model.Base{ID: "noseason"}, LibraryID: lib.ID, Title: "无季目录剧", Path: noSeasonInfo, SeasonNum: 2, EpisodeNum: 5},
 	}
 	for i := range rows {
