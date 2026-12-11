@@ -658,8 +658,22 @@ func getMediaHandler(svc *service.Container) gin.HandlerFunc {
 				m.People = people
 			}
 		}
-		c.JSON(http.StatusOK, m)
+		// 同片多段（cd2 / Part2 …）：只在真的有多段时返回，前端据此显示
+		// 「共 N 段」；播放仍走各段自己的 media id，播放器不变。
+		parts, perr := svc.Media.MediaParts(ctx, &m.Media)
+		if perr != nil {
+			parts = nil
+		}
+		c.JSON(http.StatusOK, mediaDetailPayload{MediaItem: m, Parts: parts})
 	}
+}
+
+// mediaDetailPayload 是详情接口的响应体：MediaItem 的全部字段 + 分段列表。
+// 用内嵌而不是给 MediaItem 加字段，是为了把「多段」这个展示概念留在 handler
+// 层，service.MediaItem 继续只管版本切换。
+type mediaDetailPayload struct {
+	*service.MediaItem
+	Parts []service.MediaPartView `json:"parts,omitempty"`
 }
 
 func updateMediaMetadataHandler(svc *service.Container) gin.HandlerFunc {

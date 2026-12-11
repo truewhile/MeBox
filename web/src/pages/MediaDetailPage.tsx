@@ -46,6 +46,9 @@ export function MediaDetailPage() {
         onDelete={detail.deleteMedia}
       />
 
+      <div className="relative z-10 px-6 pb-2 sm:px-10">
+      </div>
+
       {detail.hasEpisodes && (
         <div className="relative z-10 px-6 pb-8 sm:px-10 space-y-6">
           <div className="divider border-gray-200/60" />

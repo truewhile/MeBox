@@ -81,6 +81,8 @@ func (s *MediaService) SearchMediaVisibleFiltered(ctx context.Context, query str
 		YearMin:           filter.YearMin,
 		YearMax:           filter.YearMax,
 		Genres:            filter.Genres,
+		// 搜索结果同样只出现主段：cd2/Part2 归在详情页的分段里。
+		PrimaryOnly: true,
 	})
 	if err != nil {
 		return nil, err
@@ -125,6 +127,8 @@ func (s *MediaService) SearchMediaVisiblePageFiltered(ctx context.Context, query
 		YearMin:           filter.YearMin,
 		YearMax:           filter.YearMax,
 		Genres:            filter.Genres,
+		// 搜索结果同样只出现主段：cd2/Part2 归在详情页的分段里。
+		PrimaryOnly: true,
 	})
 	if err != nil {
 		return nil, 0, err

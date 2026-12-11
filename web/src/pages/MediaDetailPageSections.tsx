@@ -15,6 +15,7 @@ import { MediaDetailAdminPanel } from './MediaDetailAdminPanel'
 import { MediaDetailPoster } from './MediaDetailArtwork'
 import { MediaDetailCast } from './MediaDetailCast'
 import { MediaDetailMetadata } from './MediaDetailMetadata'
+import { MediaDetailParts } from './MediaDetailParts'
 import { mediaDetailScrapeMediaType } from './MediaDetailPageModel'
 
 interface MediaDetailPlaybackActionsProps {
@@ -179,6 +180,7 @@ export function MediaDetailMainContent({
 
       <div className="min-w-0 flex-1 space-y-5">
         <MediaDetailMetadata media={media} />
+        <MediaDetailParts media={media} />
         <div className="divider" />
         <div className="space-y-4">
           <MediaDetailPlaybackActions
