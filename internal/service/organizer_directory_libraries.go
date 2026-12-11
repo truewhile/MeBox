@@ -170,7 +170,7 @@ func isPhysicalMediaRootDir(name string) bool {
 
 func pathHasDirectChild(path, root, child string) bool {
 	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(path))
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+	if err != nil || rel == "." || relEscapesRoot(rel) {
 		return false
 	}
 	parts := strings.Split(rel, string(os.PathSeparator))

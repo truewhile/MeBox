@@ -97,7 +97,9 @@ func safeZipTarget(destRoot, name string) (string, error) {
 		return "", fmt.Errorf("unsafe zip path: %s", name)
 	}
 	cleanName := filepath.Clean(strings.ReplaceAll(trimmed, "\\", "/"))
-	if cleanName == "." || strings.HasPrefix(cleanName, "..") || filepath.IsAbs(cleanName) {
+	// 按整段判断「..」：解压条目里含连续点的名字是合法的，只有真正的上级
+	// 目录段才拒绝（下面的 rel 校验再兜一层）。
+	if cleanName == "." || hasParentDirSegment(cleanName) || filepath.IsAbs(cleanName) {
 		return "", fmt.Errorf("unsafe zip path: %s", name)
 	}
 	target := filepath.Join(destRoot, cleanName)
@@ -106,7 +108,7 @@ func safeZipTarget(destRoot, name string) (string, error) {
 		return "", err
 	}
 	rel, err := filepath.Rel(destRoot, targetAbs)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+	if err != nil || rel == "." || relEscapesRoot(rel) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("unsafe zip path: %s", name)
 	}
 	return targetAbs, nil

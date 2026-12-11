@@ -174,7 +174,38 @@ func pathWithin(path, root string) bool {
 	if err != nil {
 		return false
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return !relEscapesRoot(rel)
+}
+
+// relEscapesRoot 报告 filepath.Rel 的结果是否指向根目录之外。
+//
+// 判据是「整段等于 ..」，不是前缀匹配：写成 strings.HasPrefix(rel, "..") 会把
+// 名字本身以两个点开头的合法目录（如「..先导集」）当成上级目录，把根目录内的
+// 正常媒体判成越界；而真正越界时 Rel 的首段必然恰好是「..」。
+func relEscapesRoot(rel string) bool {
+	switch rel {
+	case "", ".":
+		return false
+	case "..":
+		return true
+	}
+	return strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// hasParentDirSegment 报告规范化后的路径里是否还有「..」这一整段。
+//
+// 用于必须直接拒绝任何上级目录引用的场景（备份文件名、解压条目名）。判据是
+// 分段比较，含连续点的正常名字（如「示例番剧...... 1」）不算上级目录。
+func hasParentDirSegment(p string) bool {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	for _, part := range strings.FieldsFunc(clean, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func mediaTypeRootDir(mediaType string) string {

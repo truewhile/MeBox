@@ -86,10 +86,24 @@ func relativePathWithinRoot(pathValue, root string) (string, bool) {
 	cleanPath := filepath.Clean(pathValue)
 	cleanRoot := filepath.Clean(root)
 	rel, err := filepath.Rel(cleanRoot, cleanPath)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+	if err != nil || rel == "." || relOutsideRoot(rel) || filepath.IsAbs(rel) {
 		return "", false
 	}
 	return rel, true
+}
+
+// relOutsideRoot 报告 filepath.Rel 的结果是否指向根目录之外。
+//
+// 不能写成 strings.HasPrefix(rel, "..")：名字以两个点开头的合法条目（例如
+// 上游截断产生的「... 1」目录）会被误判成上级目录，导致回填时漏掉这些媒体行。
+func relOutsideRoot(rel string) bool {
+	switch rel {
+	case "", ".":
+		return false
+	case "..":
+		return true
+	}
+	return strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func firstLibraryRootLabel(pathValue string) string {

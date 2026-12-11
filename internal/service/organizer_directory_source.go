@@ -89,7 +89,7 @@ func organizeTitleFromParentFolder(src, sourceRoot string, seriesLike bool) (str
 func shouldSkipOrganizeSourceVideo(path, sourceRoot string) (bool, string) {
 	cleanPath := filepath.Clean(path)
 	cleanRoot := filepath.Clean(sourceRoot)
-	if rel, err := filepath.Rel(cleanRoot, cleanPath); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+	if rel, err := filepath.Rel(cleanRoot, cleanPath); err == nil && rel != "." && !relEscapesRoot(rel) {
 		dir := filepath.Dir(rel)
 		if dir != "." {
 			for _, part := range strings.Split(dir, string(os.PathSeparator)) {

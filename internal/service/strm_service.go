@@ -1081,7 +1081,7 @@ func joinLocalRel(root, rel string) (string, error) {
 	}
 	target := filepath.Clean(filepath.Join(root, cleanRel))
 	relToRoot, err := filepath.Rel(root, target)
-	if err != nil || strings.HasPrefix(relToRoot, "..") || (relToRoot == "." && target != root) {
+	if err != nil || relEscapesRoot(relToRoot) || (relToRoot == "." && target != root) {
 		return "", errors.New("本地路径越界")
 	}
 	return target, nil

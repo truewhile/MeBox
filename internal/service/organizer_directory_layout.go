@@ -37,7 +37,7 @@ func organizeDirectoryCategoryCandidates(src, sourceRoot string) []string {
 		add(part)
 	}
 	rel, err := filepath.Rel(cleanSourceRoot, filepath.Clean(src))
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+	if err != nil || rel == "." || relEscapesRoot(rel) {
 		return out
 	}
 	dir := filepath.Dir(rel)

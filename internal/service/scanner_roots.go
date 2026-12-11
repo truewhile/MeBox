@@ -115,7 +115,7 @@ func localRelativePath(pathValue string, root *model.LibraryRoot) string {
 		return ""
 	}
 	rel, err := filepath.Rel(filepath.Clean(root.Path), filepath.Clean(pathValue))
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+	if err != nil || rel == "." || relEscapesRoot(rel) || filepath.IsAbs(rel) {
 		return ""
 	}
 	return rel

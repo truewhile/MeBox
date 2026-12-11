@@ -65,7 +65,7 @@ func (b *BackupService) backupFilePath(filename string) (string, error) {
 		return "", err
 	}
 	rel, err := filepath.Rel(dir, path)
-	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+	if err != nil || relEscapesRoot(rel) || filepath.IsAbs(rel) {
 		return "", errors.New("invalid filename")
 	}
 	return path, nil
@@ -269,7 +269,9 @@ func isValidBackupFilename(name string) bool {
 	if name == "" {
 		return false
 	}
-	if strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+	// 「..」按整段判断：含连续点的普通文件名不算穿越，真正的上级目录引用
+	// （name 恰好是 ".."）与带分隔符的路径在上面的判断里都已被挡住。
+	if strings.ContainsAny(name, "/\\") || hasParentDirSegment(name) {
 		return false
 	}
 	return isBackupFilename(name)
