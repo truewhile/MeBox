@@ -13,6 +13,7 @@ package service
 import (
 	"context"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"go.uber.org/zap"
@@ -35,27 +36,18 @@ func explicitSeasonFromPath(path string) (season int, ok bool) {
 		return 0, false
 	}
 	if m := seasonFolderRE.FindStringSubmatch(path); m != nil {
-		return parseSmallInt(m[1]), true
+		season, _ = strconv.Atoi(m[1])
+		return season, true
 	}
 	if m := seasonFileNameRE.FindStringSubmatch(path); m != nil {
-		return parseSmallInt(m[1]), true
+		season, _ = strconv.Atoi(m[1])
+		return season, true
 	}
 	return 0, false
 }
 
-func parseSmallInt(raw string) int {
-	n := 0
-	for _, r := range raw {
-		if r < '0' || r > '9' {
-			return 0
-		}
-		n = n*10 + int(r-'0')
-	}
-	return n
-}
-
 // reconcileEpisodeSeasons 按路径里的季号修正该库所有剧集行的 season_num，
-// 返回被修正的行数。幂等：值相同不产生 UPDATE，且不刷新 updated_at。
+// 返回被修正的行数。幂等：值相同不产生 UPDATE。
 func (s *ScannerService) reconcileEpisodeSeasons(ctx context.Context, lib *model.Library) int {
 	if s == nil || s.repo == nil || lib == nil || strings.TrimSpace(lib.ID) == "" {
 		return 0
@@ -78,22 +70,36 @@ func (s *ScannerService) reconcileEpisodeSeasons(ctx context.Context, lib *model
 		return 0
 	}
 
-	changed := 0
+	// 同季的行合并成一次 UPDATE，避免几千行时逐行提交。
+	idsBySeason := map[int][]string{}
 	for _, r := range rows {
 		season, ok := explicitSeasonFromPath(r.Path)
 		if !ok || season <= 0 || season == r.SeasonNum {
 			continue
 		}
-		if err := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
-			Where("id = ?", r.ID).
-			UpdateColumn("season_num", season).Error; err != nil {
-			if s.log != nil {
-				s.log.Warn("reconcile episode seasons: update failed",
-					zap.String("media_id", r.ID), zap.Int("season", season), zap.Error(err))
+		idsBySeason[season] = append(idsBySeason[season], r.ID)
+	}
+
+	changed := 0
+	for season, ids := range idsBySeason {
+		const chunk = 400
+		for start := 0; start < len(ids); start += chunk {
+			end := start + chunk
+			if end > len(ids) {
+				end = len(ids)
 			}
-			continue
+			res := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
+				Where("id IN ?", ids[start:end]).
+				Update("season_num", season)
+			if res.Error != nil {
+				if s.log != nil {
+					s.log.Warn("reconcile episode seasons: update failed",
+						zap.Int("season", season), zap.Error(res.Error))
+				}
+				continue
+			}
+			changed += int(res.RowsAffected)
 		}
-		changed++
 	}
 	if changed > 0 && s.log != nil {
 		s.log.Info("reconciled episode seasons from path",
