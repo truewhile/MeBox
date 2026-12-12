@@ -3,11 +3,13 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
 
 	"go.uber.org/zap"
 
 	"github.com/truewhile/MeBox/internal/config"
 	"github.com/truewhile/MeBox/internal/repository"
+	"github.com/truewhile/MeBox/internal/service/cloud"
 )
 
 const (
@@ -37,6 +39,9 @@ type StreamService struct {
 	// 302 到 CDN 地址，省掉 /api/strm/play 那一跳；未注入时保持原有的两跳行为，
 	// 因此测试与精简部署不受影响。
 	strmResolve func(ctx context.Context, raw, userAgent string) (*StrmPlayResult, error)
+	// strmProxy 是服务端反向代理通道（StrmService.ProxyDirect）。播放目标指向
+	// 本机 OpenList 端点又换不到 CDN 直链时用它兜底，保证客户端仍能播。
+	strmProxy func(ctx context.Context, w http.ResponseWriter, r *http.Request, link *cloud.DirectLink) error
 }
 
 // NewStreamService is the constructor.
@@ -55,6 +60,16 @@ func NewStreamService(cfg *config.Config, log *zap.Logger, repo *repository.Cont
 func (s *StreamService) SetStrmPlayTargetResolver(resolve func(ctx context.Context, raw, userAgent string) (*StrmPlayResult, error)) *StreamService {
 	if s != nil {
 		s.strmResolve = resolve
+	}
+	return s
+}
+
+// SetStrmDirectProxy 注入服务端反向代理通道（通常为 StrmService.ProxyDirect）。
+// 回环/内网播放目标换不到 CDN 直链时用它兜底：客户端只访问 MeBox 自己的地址，
+// 由服务端去本机 OpenList 取流。
+func (s *StreamService) SetStrmDirectProxy(proxy func(ctx context.Context, w http.ResponseWriter, r *http.Request, link *cloud.DirectLink) error) *StreamService {
+	if s != nil {
+		s.strmProxy = proxy
 	}
 	return s
 }
