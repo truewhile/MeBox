@@ -96,12 +96,13 @@ func groupMediaVersions(items []model.Media) []MediaItem {
 			groups = append(groups, group{rows: []model.Media{item}})
 			continue
 		}
-		if idx, ok := byKey[key]; ok {
+		mergeKey := mediaVersionMergeKey(item, key)
+		if idx, ok := byKey[mergeKey]; ok {
 			groups[idx].rows = append(groups[idx].rows, item)
 			continue
 		}
-		byKey[key] = len(groups)
-		groups = append(groups, group{key: key, rows: []model.Media{item}})
+		byKey[mergeKey] = len(groups)
+		groups = append(groups, group{key: mergeKey, rows: []model.Media{item}})
 	}
 	out := make([]MediaItem, 0, len(groups))
 	for _, g := range groups {
@@ -116,6 +117,52 @@ func groupMediaVersions(items []model.Media) []MediaItem {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
 	return out
+}
+
+// mediaVersionMergeKey 在版本身份键之外再加一层「标题编号兜底」，只作用于
+// 扁平条目（season_num=0 且 episode_num=0）。
+//
+// 起因：「某系列作品 1」到「某系列作品 10」曾共用同一个身份键，十部作品被折成
+// 一张卡。身份键修好后这层兜底继续保留——只要原始标题里的编号签名不同，就
+// 不是同一部片的多版本，哪怕清洗规则将来再次退化也不许合并。同一部片的
+// .chs/.cht、1080p/2160p、不同压制编号签名相同，仍然正常折叠。
+//
+// 番号（adult:）、文件词干（stem:）与远程 Emby（embyremote:）身份本来与标题
+// 无关：同一部片的已刮削分片与未刮削分片标题语言不同，不能按标题拆卡。
+func mediaVersionMergeKey(m model.Media, key string) string {
+	if m.SeasonNum > 0 || m.EpisodeNum > 0 {
+		return key
+	}
+	switch {
+	case strings.HasPrefix(key, "adult:"),
+		strings.HasPrefix(key, "stem:"),
+		strings.HasPrefix(key, "embyremote:"):
+		return key
+	}
+	signature := mediaVersionTitleDigits(m)
+	if signature == "" {
+		return key
+	}
+	return key + "\x00" + signature
+}
+
+// mediaVersionTitleDigits 抽取原始标题里的编号签名（按出现顺序、保留补零），
+// 只去掉年份与清晰度 / 编码等发布标记里的数字。
+func mediaVersionTitleDigits(m model.Media) string {
+	raw := firstNonEmpty(m.OriginalName, m.Title, m.Path)
+	if raw == "" {
+		return ""
+	}
+	name := trimVersionTitleExtension(pathBaseSlash(raw))
+	if name == "" {
+		return ""
+	}
+	lower := strings.ToLower(name)
+	lower = yearPattern.ReplaceAllString(lower, " ")
+	for _, pat := range versionTitleDropPatterns {
+		lower = pat.ReplaceAllString(lower, " ")
+	}
+	return strings.Join(versionTitleNumberRE.FindAllString(lower, -1), ".")
 }
 
 // GroupMediaVersions 导出多版本分组函数。
@@ -231,10 +278,7 @@ func mediaVersionGroupKey(m model.Media) string { // 远程 Emby 挂载条目保
 		case strings.TrimSpace(m.TheTVDBID) != "":
 			return fmt.Sprintf("episode:%s:thetvdb:%s:%s", kind, strings.ToLower(strings.TrimSpace(m.TheTVDBID)), episodeTag)
 		}
-		title := firstNonEmpty(m.OriginalName, m.Title)
-		if title == "" {
-			title, _ = CleanQuery(m.Path)
-		}
+		title := firstNonEmpty(m.OriginalName, m.Title, m.Path)
 		title, _ = mediaVersionTitleKey(title)
 		if title == "" {
 			return ""
@@ -311,13 +355,8 @@ func mediaVersionGroupKey(m model.Media) string { // 远程 Emby 挂载条目保
 		return "thetvdb:" + strings.ToLower(strings.TrimSpace(m.TheTVDBID))
 	}
 
-	title := firstNonEmpty(m.OriginalName, m.Title)
-	titleYear := 0
-	if title == "" {
-		title, _ = CleanQuery(m.Path)
-	} else {
-		title, titleYear = mediaVersionTitleKey(title)
-	}
+	titleRaw := firstNonEmpty(m.OriginalName, m.Title, m.Path)
+	title, titleYear := mediaVersionTitleKey(titleRaw)
 	if title == "" {
 		// 无标题时退回同目录词干（覆盖 keep_ext 的 name.mkv.strm / name.mp4.strm）
 		if stemKey := mediaVersionStemGroupKey(m, libKey); stemKey != "" {
@@ -561,8 +600,13 @@ func formatMediaSize(bytes int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }
 
+// mediaVersionTitleKey 是版本身份里的标题归一入口。
+//
+// 这里刻意不走 CleanQuery：CleanQuery 会丢掉长度 ≤1 的 ASCII token，
+// 标题尾部编号被吃掉后不同作品会折叠成一张卡（「某系列作品 1」与
+// 「某系列作品 2」同键）。CleanVersionTitle 只去噪、不丢数字。
 func mediaVersionTitleKey(value string) (string, int) {
-	cleaned, year := CleanQuery(value)
+	cleaned, year := CleanVersionTitle(value)
 	if strings.TrimSpace(cleaned) == "" {
 		cleaned = value
 	}
