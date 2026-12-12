@@ -53,37 +53,67 @@ func mergeArtworkMetadata(meta *LocalMetadata, mediaPath, showBaseDir, libraryRo
 	}
 }
 
+// posterCandidateBuilder 去重收集候选名，保持首次出现顺序。
+type posterCandidateBuilder struct {
+	names []string
+	seen  map[string]struct{}
+}
+
+func newPosterCandidateBuilder(capacity int) *posterCandidateBuilder {
+	return &posterCandidateBuilder{names: make([]string, 0, capacity), seen: map[string]struct{}{}}
+}
+
+func (b *posterCandidateBuilder) add(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	key := strings.ToLower(name)
+	if _, ok := b.seen[key]; ok {
+		return
+	}
+	b.seen[key] = struct{}{}
+	b.names = append(b.names, name)
+}
+
+// localPosterPrimaryCandidates 返回优先级最高的同名海报：<stem>-poster / .poster
+// 以及编号命名衍生名。这些是下载工具/刮削器明确命名的"这条片的海报"，
+// 横版竖版都算数，调用方用 explicitPosterImage 判定。
+func localPosterPrimaryCandidates(mediaPath string) []string {
+	b := newPosterCandidateBuilder(16)
+	for _, base := range mediaSidecarBaseVariants(mediaPath) {
+		b.add(base + "-poster")
+		b.add(base + ".poster")
+	}
+	return append(adultArtworkNameCandidates(mediaPath, "poster"), b.names...)
+}
+
+// localPosterGenericCandidates 返回目录级通用海报名。这些名字与具体文件无关，
+// 只能靠目录结构推断归属，调用方需限制为单文件目录。
+func localPosterGenericCandidates() []string {
+	return []string{"poster", "folder", "cover", "movie", "show"}
+}
+
+// localPosterLooseCandidates 返回兜底候选：弱同名（cover/base/thumb）与 thumb。
+// 它们容易和剧照/横图混淆，所以排在通用海报之后。
+func localPosterLooseCandidates(mediaPath string) []string {
+	b := newPosterCandidateBuilder(16)
+	for _, base := range mediaSidecarBaseVariants(mediaPath) {
+		b.add(base + "-cover")
+		b.add(base + ".cover")
+		b.add(base)
+		b.add(base + "-thumb")
+		b.add(base + ".thumb")
+	}
+	b.add("thumb")
+	return b.names
+}
+
+// localPosterCandidates 保留旧的合并视图：优先级从高到低。
 func localPosterCandidates(mediaPath string) []string {
-	names := make([]string, 0, 24)
-	seen := map[string]struct{}{}
-	add := func(name string) {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			return
-		}
-		key := strings.ToLower(name)
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		names = append(names, name)
-	}
-	for _, base := range mediaSidecarBaseVariants(mediaPath) {
-		add(base + "-poster")
-		add(base + ".poster")
-		add(base + "-cover")
-		add(base + ".cover")
-		add(base)
-	}
-	for _, name := range []string{"poster", "folder", "cover", "movie", "show"} {
-		add(name)
-	}
-	for _, base := range mediaSidecarBaseVariants(mediaPath) {
-		add(base + "-thumb")
-		add(base + ".thumb")
-	}
-	add("thumb")
-	return append(adultArtworkNameCandidates(mediaPath, "poster"), names...)
+	out := localPosterPrimaryCandidates(mediaPath)
+	out = append(out, localPosterGenericCandidates()...)
+	return append(out, localPosterLooseCandidates(mediaPath)...)
 }
 
 func localBackdropCandidates(mediaPath string) []string {
@@ -214,20 +244,43 @@ func nfoBackdropValues(doc *nfoDocument) []string {
 
 func firstLocalPoster(mediaPath, showBaseDir string) string {
 	mediaDir := filepath.Dir(mediaPath)
-	dirs := []string{}
+	dirs := []string{mediaDir}
 	if showBaseDir != "" && !samePath(showBaseDir, mediaDir) {
 		dirs = append(dirs, showBaseDir)
 	}
-	dirs = append(dirs, mediaDir)
+	// 1) 同名 poster：显式命名，横版竖版都认。先在媒体目录找，再退到剧根目录
+	//    （剧场版/合集会把 <剧名>-poster.jpg 放在上一层）。
+	primary := localPosterPrimaryCandidates(mediaPath)
 	for _, dir := range dirs {
-		if localPoster := firstExistingPosterImage(dir, localPosterCandidates(mediaPath)...); localPoster != "" {
+		if localPoster := firstExistingPosterImage(dir, true, primary...); localPoster != "" {
+			return localPoster
+		}
+	}
+	// 2) 目录级通用海报（poster.jpg 之类）只能靠猜。媒体目录若平铺了多部片子，
+	//    用它会让每个条目显示同一张图（下载站平铺目录的常见情况），所以只在
+	//    单文件目录放行；剧根目录是剧级海报的正常位置，不受此限制。
+	for _, dir := range dirs {
+		if dir == mediaDir && countMediaFilesInDir(mediaDir) > 1 {
+			continue
+		}
+		if localPoster := firstExistingPosterImage(dir, false, localPosterGenericCandidates()...); localPoster != "" {
+			return localPoster
+		}
+	}
+	// 3) 弱同名与 thumb 兜底（容易和剧照混淆，最后才用）。
+	loose := localPosterLooseCandidates(mediaPath)
+	for _, dir := range dirs {
+		if localPoster := firstExistingPosterImage(dir, true, loose...); localPoster != "" {
 			return localPoster
 		}
 	}
 	return ""
 }
 
-func firstExistingPosterImage(dir string, names ...string) string {
+// firstExistingPosterImage 在 dir 里按名字顺序找第一张可用海报。
+// explicit=true 时用于同名前缀海报：横版也接受，但要求能解码且不是占位小图；
+// explicit=false 时用于目录级通用名：沿用竖图过滤，避免把横版截图当海报。
+func firstExistingPosterImage(dir string, explicit bool, names ...string) string {
 	if dir == "" {
 		return ""
 	}
@@ -237,7 +290,16 @@ func firstExistingPosterImage(dir string, names ...string) string {
 		}
 		for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tbn", ".img"} {
 			path := filepath.Join(dir, name+ext)
-			if fileExists(path) && likelyPosterImage(path) {
+			if !fileExists(path) {
+				continue
+			}
+			if explicit {
+				if explicitPosterImage(path) {
+					return filepath.Clean(path)
+				}
+				continue
+			}
+			if likelyPosterImage(path) {
 				return filepath.Clean(path)
 			}
 		}
@@ -338,17 +400,45 @@ func isRejectedPosterName(name string) bool {
 	return false
 }
 
-func likelyPosterImage(path string) bool {
+// posterImageConfig 解码图片尺寸；文件打不开或格式识别失败时 ok=false。
+func posterImageConfig(path string) (image.Config, bool) {
+	var cfg image.Config
 	file, err := os.Open(path) // #nosec G304 -- path is a discovered artwork sidecar under the configured library root.
 	if err != nil {
-		return false
+		return cfg, false
 	}
 	defer file.Close()
-	cfg, _, err := image.DecodeConfig(file)
+	cfg, _, err = image.DecodeConfig(file)
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return cfg, false
+	}
+	return cfg, true
+}
+
+// minPosterEdge 过滤 1x1 之类的占位图（下载工具/失败请求留下的空图）。
+const minPosterEdge = 64
+
+func likelyPosterImage(path string) bool {
+	cfg, ok := posterImageConfig(path)
+	if !ok {
+		// 历史行为：解不开就当可用，避免因个别编码不支持而丢掉整张海报。
 		return true
 	}
+	if cfg.Width < minPosterEdge || cfg.Height < minPosterEdge {
+		return false
+	}
 	return cfg.Height >= cfg.Width
+}
+
+// explicitPosterImage 判定显式命名的海报（<stem>-poster.jpg 等）：
+// 横版也接受，但必须不是占位小图。解不开的图片沿用历史行为视为可用，
+// 避免个别编码不支持时把整张海报丢掉。
+func explicitPosterImage(path string) bool {
+	cfg, ok := posterImageConfig(path)
+	if !ok {
+		return true
+	}
+	return cfg.Width >= minPosterEdge && cfg.Height >= minPosterEdge
 }
 
 func fileExists(path string) bool {
