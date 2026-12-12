@@ -122,7 +122,7 @@ func groupMediaVersions(items []model.Media) []MediaItem {
 // mediaVersionMergeKey 在版本身份键之外再加一层「标题编号兜底」，只作用于
 // 扁平条目（season_num=0 且 episode_num=0）。
 //
-// 起因：「榨精病棟 1」到「榨精病棟 10」曾共用同一个身份键，十部作品被折成
+// 起因：「某系列作品 1」到「某系列作品 10」曾共用同一个身份键，十部作品被折成
 // 一张卡。身份键修好后这层兜底继续保留——只要原始标题里的编号签名不同，就
 // 不是同一部片的多版本，哪怕清洗规则将来再次退化也不许合并。同一部片的
 // .chs/.cht、1080p/2160p、不同压制编号签名相同，仍然正常折叠。
@@ -603,8 +603,8 @@ func formatMediaSize(bytes int64) string {
 // mediaVersionTitleKey 是版本身份里的标题归一入口。
 //
 // 这里刻意不走 CleanQuery：CleanQuery 会丢掉长度 ≤1 的 ASCII token，
-// 标题尾部编号被吃掉后不同作品会折叠成一张卡（「榨精病棟 1」与
-// 「榨精病棟 2」同键）。CleanVersionTitle 只去噪、不丢数字。
+// 标题尾部编号被吃掉后不同作品会折叠成一张卡（「某系列作品 1」与
+// 「某系列作品 2」同键）。CleanVersionTitle 只去噪、不丢数字。
 func mediaVersionTitleKey(value string) (string, int) {
 	cleaned, year := CleanVersionTitle(value)
 	if strings.TrimSpace(cleaned) == "" {

@@ -298,7 +298,7 @@ var versionTitleNumberRE = regexp.MustCompile(`\d+`)
 //
 // 不能直接复用 CleanQuery：它面向 TMDb 搜索，会把长度 ≤1 的 ASCII token 当
 // 碎片丢掉（「2」「v」之类）。那条规则一旦用在版本身份上，标题尾部编号就会
-// 被吃掉——「榨精病棟 1」到「榨精病棟 10」全部算成「榨精病棟」，十部作品被
+// 被吃掉——「某系列作品 1」到「某系列作品 10」全部算成「某系列作品」，十部作品被
 // 折成同一张卡。这里保留所有字母数字 token（含单个数字），只去掉标点、空白、
 // 字幕标记、清晰度 / 编码标记与压制组后缀；同一部片的多版本（.chs / .cht /
 // 1080p / 2160p）因此仍然折叠。
@@ -408,7 +408,7 @@ func versionTitleTokenDropped(token string) bool {
 		}
 	}
 	// 单个 ASCII 字母（v / x / 版本字母）不是标题内容；单个数字必须保留，
-	// 「榨精病棟 1」的 1 就是作品身份的一部分。
+	// 「某系列作品 1」的 1 就是作品身份的一部分。
 	if runes := []rune(token); len(runes) == 1 && runes[0] < 128 && !unicode.IsDigit(runes[0]) {
 		return true
 	}
