@@ -120,7 +120,7 @@ func mobileAuthRequired(svc *service.Container) gin.HandlerFunc {
 				"auth session required; sign in again", false, 0)
 			return
 		}
-		session, err := svc.AuthSessions.Validate(c.Request.Context(), sessionID, claims.UserID)
+		session, err := svc.AuthSessions.ValidateAndTouch(c.Request.Context(), sessionID, claims.UserID)
 		if err != nil {
 			if service.IsTransientDatabaseLock(err) {
 				writeMobileError(c, http.StatusServiceUnavailable, mobileCodeServiceUnavailable,
@@ -136,11 +136,6 @@ func mobileAuthRequired(svc *service.Container) gin.HandlerFunc {
 		c.Set(middleware.CtxUserTier, claims.Tier)
 		c.Set(middleware.CtxAuthSessionID, sessionID)
 		c.Set(mobileCtxAuthSession, session)
-		// 每个请求写一次 last_used_at 会在 SQLite 上造成不必要的写锁竞争；
-		// 一分钟内的重复请求不更新，足以支撑设备列表的“最近活动”。
-		if time.Since(session.LastUsedAt) > time.Minute {
-			svc.AuthSessions.Touch(c.Request.Context(), sessionID)
-		}
 		c.Next()
 	}
 }

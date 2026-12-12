@@ -48,7 +48,7 @@ func wireAuthSessionValidator(svc *service.Container) {
 		if svc == nil || svc.AuthSessions == nil {
 			return nil
 		}
-		_, err := svc.AuthSessions.Validate(ctx, sessionID, userID)
+		_, err := svc.AuthSessions.ValidateAndTouch(ctx, sessionID, userID)
 		if err == nil {
 			return nil
 		}

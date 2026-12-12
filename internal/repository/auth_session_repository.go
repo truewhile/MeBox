@@ -39,12 +39,15 @@ func (r *AuthSessionRepository) FindByID(ctx context.Context, id string) (*model
 	return &s, nil
 }
 
-// TouchLastUsed 更新会话最近使用时间。
-func (r *AuthSessionRepository) TouchLastUsed(ctx context.Context, id string, at time.Time) error {
+// TouchActivity 更新会话最近活动时间，并滑动会话过期时间。
+func (r *AuthSessionRepository) TouchActivity(ctx context.Context, id string, at, expiresAt time.Time) error {
 	return withSQLiteBusyRetry(ctx, func() error {
 		return r.db.WithContext(ctx).Model(&model.AuthSession{}).
 			Where("id = ? AND revoked = ?", id, false).
-			Update("last_used_at", at).Error
+			Updates(map[string]any{
+				"last_used_at": at,
+				"expires_at":   expiresAt,
+			}).Error
 	})
 }
 

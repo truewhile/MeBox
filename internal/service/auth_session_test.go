@@ -26,6 +26,9 @@ func newAuthSessionTestEnv(t *testing.T) (*AuthSessionService, *TokenService, *r
 		_, err := sessions.Validate(ctx, sessionID, userID)
 		return err
 	})
+	tokens.SetSessionActivity(func(ctx context.Context, sessionID, userID string) error {
+		return sessions.Touch(ctx, sessionID)
+	})
 	return sessions, tokens, repos
 }
 
@@ -257,5 +260,138 @@ func TestAuthSessionExpiry(t *testing.T) {
 	sessions.now = time.Now
 	if _, err := sessions.Validate(context.Background(), session.ID, user.ID); !errors.Is(err, ErrAuthSessionExpired) {
 		t.Fatalf("expired validate err = %v, want ErrAuthSessionExpired", err)
+	}
+}
+
+// TestAuthSessionSlidingExpiry 覆盖「持续使用就续期」：活动请求把会话
+// 过期时间滑动到最近一次活动 + 30 天；超过 30 天没有活动则按空闲过期。
+func TestAuthSessionSlidingExpiry(t *testing.T) {
+	sessions, _, repos := newAuthSessionTestEnv(t)
+	ctx := context.Background()
+	user := seedSessionUser(t, repos)
+
+	base := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	sessions.now = func() time.Time { return base }
+	session, err := sessions.Create(ctx, CreateAuthSessionInput{
+		UserID:   user.ID,
+		DeviceID: "device-sliding",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if want := base.Add(RefreshTokenDuration); !session.ExpiresAt.Equal(want) {
+		t.Fatalf("initial expires_at = %s, want %s", session.ExpiresAt, want)
+	}
+
+	// 第 10 天有活动：过期时间滑动到第 40 天。
+	activeAt := base.Add(10 * 24 * time.Hour)
+	sessions.now = func() time.Time { return activeAt }
+	touched, err := sessions.ValidateAndTouch(ctx, session.ID, user.ID)
+	if err != nil {
+		t.Fatalf("validate and touch: %v", err)
+	}
+	if want := activeAt.Add(RefreshTokenDuration); !touched.ExpiresAt.Equal(want) {
+		t.Fatalf("expires_at after touch = %s, want %s", touched.ExpiresAt, want)
+	}
+	stored, err := repos.AuthSession.FindByID(ctx, session.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("load touched session: %v", err)
+	}
+	if stored.ExpiresAt.Unix() != touched.ExpiresAt.Unix() {
+		t.Fatalf("stored expires_at = %s, want %s", stored.ExpiresAt, touched.ExpiresAt)
+	}
+
+	// 再第 29 天有活动：继续滑动到第 69 天。
+	later := activeAt.Add(29 * 24 * time.Hour)
+	sessions.now = func() time.Time { return later }
+	touched, err = sessions.ValidateAndTouch(ctx, session.ID, user.ID)
+	if err != nil {
+		t.Fatalf("second validate and touch: %v", err)
+	}
+	if want := later.Add(RefreshTokenDuration); !touched.ExpiresAt.Equal(want) {
+		t.Fatalf("expires_at after second touch = %s, want %s", touched.ExpiresAt, want)
+	}
+
+	// 从最后一次活动起空闲超过 30 天：会话过期，活动请求不能把它复活。
+	sessions.now = func() time.Time { return later.Add(RefreshTokenDuration + time.Second) }
+	if _, err := sessions.ValidateAndTouch(ctx, session.ID, user.ID); !errors.Is(err, ErrAuthSessionExpired) {
+		t.Fatalf("idle validate err = %v, want ErrAuthSessionExpired", err)
+	}
+}
+
+// TestRefreshExtendsAuthSessionExpiry 覆盖「只刷新、不访问其他接口」也算活动：
+// 刷新令牌轮换成功后，会话过期时间同样滑动 30 天。
+func TestRefreshExtendsAuthSessionExpiry(t *testing.T) {
+	sessions, tokens, repos := newAuthSessionTestEnv(t)
+	ctx := context.Background()
+	user := seedSessionUser(t, repos)
+
+	base := time.Now().Add(-10 * 24 * time.Hour)
+	sessions.now = func() time.Time { return base }
+	session, err := sessions.Create(ctx, CreateAuthSessionInput{UserID: user.ID, DeviceID: "device-refresh-slide"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	pair, err := tokens.IssuePairForSession(ctx, user.ID, user.Role, user.Tier, session.ID)
+	if err != nil {
+		t.Fatalf("issue pair: %v", err)
+	}
+
+	refreshAt := base.Add(10 * 24 * time.Hour)
+	sessions.now = func() time.Time { return refreshAt }
+	if _, err := tokens.Refresh(ctx, pair.RefreshToken); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	stored, err := repos.AuthSession.FindByID(ctx, session.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("load session after refresh: %v", err)
+	}
+	if want := refreshAt.Add(RefreshTokenDuration); stored.ExpiresAt.Unix() != want.Unix() {
+		t.Fatalf("session expires_at after refresh = %s, want %s", stored.ExpiresAt, want)
+	}
+}
+
+// TestAuthSessionRenewsOncePerCalendarDay 覆盖续期写库频率：同一自然日
+// 已经更新过就不再写库，跨自然日后的首次活动才再次续期。
+func TestAuthSessionRenewsOncePerCalendarDay(t *testing.T) {
+	sessions, _, repos := newAuthSessionTestEnv(t)
+	ctx := context.Background()
+	user := seedSessionUser(t, repos)
+
+	base := time.Date(2025, 1, 2, 10, 0, 0, 0, time.Local)
+	sessions.now = func() time.Time { return base }
+	session, err := sessions.Create(ctx, CreateAuthSessionInput{UserID: user.ID, DeviceID: "device-daily"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	initialExpiry := session.ExpiresAt
+	initialLastUsed := session.LastUsedAt
+
+	// 当天稍后再次活动：不写库，过期时间保持不变。
+	sessions.now = func() time.Time { return base.Add(2 * time.Hour) }
+	if _, err := sessions.ValidateAndTouch(ctx, session.ID, user.ID); err != nil {
+		t.Fatalf("same-day validate and touch: %v", err)
+	}
+	stored, err := repos.AuthSession.FindByID(ctx, session.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("load same-day session: %v", err)
+	}
+	if stored.ExpiresAt.Unix() != initialExpiry.Unix() || stored.LastUsedAt.Unix() != initialLastUsed.Unix() {
+		t.Fatalf("same-day activity should not renew: last_used=%s expires=%s", stored.LastUsedAt, stored.ExpiresAt)
+	}
+
+	// 跨到第二天：首次活动续期。
+	nextDay := base.Add(26 * time.Hour)
+	sessions.now = func() time.Time { return nextDay }
+	if _, err := sessions.ValidateAndTouch(ctx, session.ID, user.ID); err != nil {
+		t.Fatalf("next-day validate and touch: %v", err)
+	}
+	stored, err = repos.AuthSession.FindByID(ctx, session.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("load next-day session: %v", err)
+	}
+	if want := nextDay.Add(RefreshTokenDuration); stored.ExpiresAt.Unix() != want.Unix() {
+		t.Fatalf("next-day expires_at = %s, want %s", stored.ExpiresAt, want)
 	}
 }

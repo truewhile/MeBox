@@ -38,9 +38,14 @@ func (s *AuthSession) BeforeCreate(_ *gorm.DB) error {
 	return nil
 }
 
+// IsExpiredAt 判断会话在给定时间是否超过有效期。
+func (s *AuthSession) IsExpiredAt(now time.Time) bool {
+	return s != nil && !s.ExpiresAt.IsZero() && now.After(s.ExpiresAt)
+}
+
 // IsExpired 判断会话是否超过最长有效期。
 func (s *AuthSession) IsExpired() bool {
-	return s != nil && !s.ExpiresAt.IsZero() && time.Now().After(s.ExpiresAt)
+	return s.IsExpiredAt(time.Now())
 }
 
 // IsValid 判断会话当前是否可继续使用。

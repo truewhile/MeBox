@@ -268,6 +268,9 @@ func (b *serviceContainerBuilder) initIdentityServices() {
 		_, err := b.c.AuthSessions.Validate(ctx, sessionID, userID)
 		return err
 	})
+	b.c.Token.SetSessionActivity(func(ctx context.Context, sessionID, userID string) error {
+		return b.c.AuthSessions.Touch(ctx, sessionID)
+	})
 	b.c.Auth = NewAuthService(b.cfg, b.log, b.repos, b.c.Token, b.c.Permissions)
 	b.c.Auth.SetAuthSessionService(b.c.AuthSessions)
 	b.c.Sessions = NewSessionTrackerService(b.log)

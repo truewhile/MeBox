@@ -66,6 +66,9 @@ type TokenService struct {
 	// sessionValidator 校验刷新令牌所属认证会话是否仍有效；由服务构建器
 	// 注入，nil 表示不做会话校验（测试或旧配置）。
 	sessionValidator func(ctx context.Context, sessionID, userID string) error
+
+	// sessionActivity 在刷新成功后续期会话；nil 表示不续期。
+	sessionActivity func(ctx context.Context, sessionID, userID string) error
 }
 
 // NewTokenService 创建令牌服务实例。
@@ -122,6 +125,14 @@ func (s *TokenService) IssuePairBestEffortForSession(ctx context.Context, userID
 // SetSessionValidator 注入认证会话校验器。
 func (s *TokenService) SetSessionValidator(fn func(ctx context.Context, sessionID, userID string) error) {
 	s.sessionValidator = fn
+}
+
+// SetSessionActivity 注入刷新成功后的会话活动回调。
+//
+// 刷新令牌轮换成功本身也是一次使用，需要滑动续期认证会话；否则用户
+// 只在第 29 天刷新、期间没有其他请求时，会话仍会在第 30 天按旧时间过期。
+func (s *TokenService) SetSessionActivity(fn func(ctx context.Context, sessionID, userID string) error) {
+	s.sessionActivity = fn
 }
 
 func (s *TokenService) issuePair(ctx context.Context, userID, role, tier, sessionID string, bestEffort bool) (*TokenPair, error) {
@@ -355,6 +366,12 @@ func (s *TokenService) refreshOnce(ctx context.Context, tokenHash string) (*Toke
 	pair, err := s.IssuePairBestEffortForSession(ctx, user.ID, user.Role, user.Tier, rt.AuthSessionID)
 	if err != nil {
 		return nil, err
+	}
+	if rt.AuthSessionID != "" && s.sessionActivity != nil {
+		if err := s.sessionActivity(ctx, rt.AuthSessionID, user.ID); err != nil && s.log != nil {
+			s.log.Warn("touch auth session after refresh failed",
+				zap.String("session_id", rt.AuthSessionID), zap.Error(err))
+		}
 	}
 	// 必须在结束 flight 之前记住本次轮换：否则等待中的请求会在 flight 与
 	// 复用表之间的空档里查不到记录，把并发刷新误判为 revoked。

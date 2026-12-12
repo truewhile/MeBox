@@ -404,11 +404,11 @@ func TestDefaultAdminCannotBeDemoted(t *testing.T) {
 	}
 }
 
-// TestIssueEmbyTokenIsLongLived verifies the Emby/Jellyfin compatibility token
-// outlives the 60-minute access token (Emby clients have no refresh mechanism,
-// so a short token caused them to drop login / fail playback hourly), parses
-// with the JWT secret, and carries the user's identity/role/tier.
-func TestIssueEmbyTokenIsLongLived(t *testing.T) {
+// TestIssueEmbyTokenFallbackIsLongLived verifies the no-session Emby fallback
+// token outlives the 60-minute access token, parses with the JWT secret, and
+// carries the user's identity/role/tier. Session-bound Emby tokens are covered
+// by TestEmbyTokenBoundToSession.
+func TestIssueEmbyTokenFallbackIsLongLived(t *testing.T) {
 	_, auth, _, _ := newAuthTestServices(t)
 	u := &model.User{Base: model.Base{ID: "u-emby"}, Username: "emby", Role: "user", Tier: "plus"}
 
@@ -431,7 +431,7 @@ func TestIssueEmbyTokenIsLongLived(t *testing.T) {
 	if ttl <= AccessTokenDuration {
 		t.Fatalf("emby token ttl %v not longer than access token ttl %v", ttl, AccessTokenDuration)
 	}
-	if ttl < EmbyTokenDuration-time.Hour {
-		t.Fatalf("emby token ttl %v shorter than expected ~%v", ttl, EmbyTokenDuration)
+	if ttl < EmbyFallbackTokenDuration-time.Hour {
+		t.Fatalf("emby fallback token ttl %v shorter than expected ~%v", ttl, EmbyFallbackTokenDuration)
 	}
 }

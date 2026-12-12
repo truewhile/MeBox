@@ -76,17 +76,25 @@ func (s *AuthService) IssueExternalPlaybackToken(u *model.User, mediaID string, 
 	return t.SignedString([]byte(s.cfg.Secrets.JWTSecret))
 }
 
-// EmbyTokenDuration 是第三方 Emby/Jellyfin 客户端访问令牌的有效期。
+// EmbyTokenDuration 是绑定设备会话的 Emby/Jellyfin 访问令牌有效期。
+//
 // Emby 协议没有 refresh token 机制——客户端登录一次后把 AccessToken
 // 长期保存并反复使用，直到用户主动登出。若给它们签发 60 分钟的普通
-// access token，客户端每小时就会掉登录、无法播放、媒体库无法刷新。
-// 因此为这些设备签发长期令牌（与 refresh token 一致的 30 天），匹配
-// Emby 持久化令牌的语义。
-const EmbyTokenDuration = 30 * 24 * time.Hour
+// access token，客户端每小时就会掉登录；30 天固定有效期也会让持续使用
+// 的客户端每月重新登录一次。
+//
+// 因此这里签发足够长的 JWT，让「持续使用」不受固定天数限制；真正的
+// 空闲过期由 auth_sessions 的 30 天滑动会话控制：连续有请求就续期，
+// 30 天没有任何请求才会失效。
+const EmbyTokenDuration = 10 * 365 * 24 * time.Hour
 
-// IssueEmbyToken 为第三方客户端（Emby/Jellyfin 兼容层）签发一个长期
-// JWT。它与普通 access token 使用相同的密钥与 Claims，因此沿用现有的
-// EmbyAuthRequired 校验逻辑，只是有效期更长。
+// EmbyFallbackTokenDuration 是会话仓储不可用时签发的无 sid 兜底令牌。
+// 这种令牌没有会话可以撤销，也不参与滑动过期，因此保持较短有效期。
+const EmbyFallbackTokenDuration = 30 * 24 * time.Hour
+
+// IssueEmbyToken 为第三方客户端（Emby/Jellyfin 兼容层）签发一个兜底
+// JWT。它不带 sid，只用于会话仓储不可用或生成播放重定向地址的场景；
+// 正常登录应使用 IssueEmbyTokenWithSession 签发绑定会话的令牌。
 func (s *AuthService) IssueEmbyToken(u *model.User) (string, error) {
 	claims := Claims{
 		UserID: u.ID,
@@ -94,7 +102,7 @@ func (s *AuthService) IssueEmbyToken(u *model.User) (string, error) {
 		Tier:   u.Tier,
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(EmbyTokenDuration)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(EmbyFallbackTokenDuration)),
 			Issuer:    "mebox",
 			Subject:   u.ID,
 		},

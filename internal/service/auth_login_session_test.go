@@ -31,6 +31,9 @@ func newAuthChainTestEnv(t *testing.T) (*Container, *AuthService, *AuthSessionSe
 		_, err := sessions.Validate(ctx, sessionID, userID)
 		return err
 	})
+	tokens.SetSessionActivity(func(ctx context.Context, sessionID, userID string) error {
+		return sessions.Touch(ctx, sessionID)
+	})
 	auth := NewAuthService(cfg, log, repos, tokens, NewPermissionService(log, repos))
 	auth.SetAuthSessionService(sessions)
 	return &Container{Repo: repos, Log: log}, auth, sessions, tokens, repos
@@ -141,6 +144,12 @@ func TestEmbyTokenBoundToSession(t *testing.T) {
 	}
 	if claims.Sid == "" {
 		t.Fatal("emby token missing sid")
+	}
+	if claims.ExpiresAt == nil {
+		t.Fatal("emby token missing expiry")
+	}
+	if ttl := time.Until(claims.ExpiresAt.Time); ttl < EmbyTokenDuration-time.Hour {
+		t.Fatalf("emby session token ttl %v shorter than expected ~%v", ttl, EmbyTokenDuration)
 	}
 	session, err := sessions.Validate(ctx, claims.Sid, user.ID)
 	if err != nil || session == nil {

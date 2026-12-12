@@ -92,20 +92,79 @@ func (s *AuthSessionService) Validate(ctx context.Context, sessionID, userID str
 	if session.Revoked {
 		return nil, ErrAuthSessionRevoked
 	}
-	if session.IsExpired() {
+	if session.IsExpiredAt(s.currentTime()) {
 		return nil, ErrAuthSessionExpired
 	}
 	return session, nil
 }
 
-// Touch 更新会话最近使用时间，失败只记日志，不影响请求。
-func (s *AuthSessionService) Touch(ctx context.Context, sessionID string) {
+// authSessionExpiryRenewWindow 是临近过期时的强制续期窗口。
+//
+// 正常情况下每个自然日只写一次续期；如果会话已经逼近过期（例如历史数据
+// 的 last_used_at 曾被更新、但 expires_at 没有同步延长），则不再等待下一天，
+// 直接强制续期，避免活跃会话在窗口内过期。
+const authSessionExpiryRenewWindow = 24 * time.Hour
+
+// sameCalendarDay 判断两个时间是否落在同一个自然日（按 now 的时区）。
+func sameCalendarDay(a, b time.Time) bool {
+	ay, am, ad := a.Date()
+	by, bm, bd := b.Date()
+	return ay == by && am == bm && ad == bd
+}
+
+// ValidateAndTouch 校验会话，并在请求构成有效活动时滑动续期。
+//
+// 续期规则：最近一次活动时间 + RefreshTokenDuration（30 天）。
+// 只有会话仍然有效时才会续期；超过 30 天没有任何请求的会话会先返回
+// ErrAuthSessionExpired，不会被活动续期复活。
+func (s *AuthSessionService) ValidateAndTouch(ctx context.Context, sessionID, userID string) (*model.AuthSession, error) {
+	session, err := s.Validate(ctx, sessionID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.touchSession(ctx, session); err != nil && s.log != nil {
+		s.log.Debug("touch auth session failed", zap.String("session_id", session.ID), zap.Error(err))
+	}
+	return session, nil
+}
+
+// Touch 记录一次会话活动并滑动续期（幂等）。
+//
+// 供刷新令牌轮换成功后调用：刷新本身也是一次使用，不能因为只刷新不访问
+// 其他接口而让会话在旧时间点过期。
+func (s *AuthSessionService) Touch(ctx context.Context, sessionID string) error {
 	if s == nil || sessionID == "" {
-		return
+		return nil
 	}
-	if err := s.repo.AuthSession.TouchLastUsed(ctx, sessionID, s.currentTime()); err != nil && s.log != nil {
-		s.log.Debug("touch auth session failed", zap.String("session_id", sessionID), zap.Error(err))
+	session, err := s.repo.AuthSession.FindByID(ctx, strings.TrimSpace(sessionID))
+	if err != nil {
+		return err
 	}
+	if session == nil || session.Revoked || session.IsExpiredAt(s.currentTime()) {
+		return nil
+	}
+	return s.touchSession(ctx, session)
+}
+
+func (s *AuthSessionService) touchSession(ctx context.Context, session *model.AuthSession) error {
+	if s == nil || session == nil {
+		return nil
+	}
+	now := s.currentTime()
+	if !session.LastUsedAt.IsZero() {
+		lastUsed := session.LastUsedAt.In(now.Location())
+		// 同一个自然日已经更新过就不再写库；临近过期时例外，强制续期。
+		if sameCalendarDay(lastUsed, now) && session.ExpiresAt.Sub(now) > authSessionExpiryRenewWindow {
+			return nil
+		}
+	}
+	expiresAt := now.Add(RefreshTokenDuration)
+	if err := s.repo.AuthSession.TouchActivity(ctx, session.ID, now, expiresAt); err != nil {
+		return err
+	}
+	session.LastUsedAt = now
+	session.ExpiresAt = expiresAt
+	return nil
 }
 
 // Revoke 撤销单个会话及其名下刷新令牌（幂等）。
