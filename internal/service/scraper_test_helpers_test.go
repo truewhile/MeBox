@@ -90,7 +90,7 @@ func newTestScraper(t *testing.T) (*ScraperService, *repository.Container, func(
 		upstream.Close()
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.Library{}, &model.Series{}, &model.Media{}); err != nil {
+	if err := db.AutoMigrate(&model.Library{}, &model.Series{}, &model.Media{}, &model.Setting{}); err != nil {
 		upstream.Close()
 		t.Fatal(err)
 	}
