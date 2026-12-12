@@ -31,7 +31,14 @@ export function useLibraryData(
   const [loadingSeriesEpisodes, setLoadingSeriesEpisodes] = useState(false)
 
   const isSeriesLibrary = isSeriesLibraryType(library?.type)
-  const hasEpisodicItems = useMemo(() => items.some(isEpisodeLike), [items])
+  // 剧集判定以库类型为准：movie / adult 库里的 season/episode 是刮削残留，
+  // 只看当前页里有没有剧集字段就把整库二次折叠成剧集卡，会把同名的不同作品
+  // 合成一张。库类型已知时一律按类型判定；只有类型缺失（旧缓存 / 尚未返回）
+  // 才用已加载的全部条目兜底，而不是只看第一页。
+  const hasEpisodicItems = useMemo(() => {
+    if (isSeriesLibrary || library?.type) return false
+    return items.some(isEpisodeLike)
+  }, [isSeriesLibrary, library?.type, items])
   const isSeries = isSeriesLibrary || serverSeriesCards.length > 0 || hasEpisodicItems
 
   const seriesCards = useMemo(() => {
