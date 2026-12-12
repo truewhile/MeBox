@@ -89,14 +89,15 @@ func personImageHandler(svc *service.Container) gin.HandlerFunc {
 		}
 		// 本地兜底：MeBox 的人员大多只有名字、没有 profile_url。配置了
 		// media.person_avatar_dir（例如指向另一台 Emby 的 metadata/people）时，
-		// 按「名字-tmdb-」到该目录里找头像；默认不启用，不猜任何路径。
+		// 先按 tmdb id、再按「名字-tmdb-」/裸名字到该目录里找头像；默认不启用，
+		// 不猜任何路径。id 与原名都取自这次已经查出来的 person 行，不再额外查库。
 		avatarDir := ""
 		if svc.Cfg != nil {
 			avatarDir = svc.Cfg.Media.PersonAvatarDir
 		}
 		if avatarDir != "" && svc.PersonQuery != nil {
 			if person, err := svc.PersonQuery.Person(c.Request.Context(), c.Param("id")); err == nil && person != nil {
-				if path := service.PersonLocalImagePath(avatarDir, person.Name); path != "" {
+				if path := service.PersonLocalImagePath(avatarDir, person.Name, person.TMDBPersonID, person.OriginalName); path != "" {
 					c.Header("Cache-Control", "public, max-age=86400")
 					c.File(path)
 					return
