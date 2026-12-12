@@ -179,6 +179,9 @@ func (s *ScannerService) scanLocalLibraryRoot(ctx context.Context, lib *model.Li
 func (s *ScannerService) scanLocalLibraryFiles(ctx context.Context, lib *model.Library, root *model.LibraryRoot, existingMedia map[string]existingLocalMedia, writeBatch *localMediaWriteBatch, res *ScanResult) (map[string]struct{}, error) {
 	seen := make(map[string]struct{})
 	seenInodes := existingLocalMediaFileIDs(existingMedia)
+	// walk 会给根目录本身也回调一次，而根目录可能就叫 Extras；只有根以下的
+	// 附属资源目录才整棵跳过（SkipDir 由 walk 直接返回给 WalkDir）。
+	rootPath := filepath.Clean(root.Path)
 	walkFn := func(path string, info walkInfo) error {
 		select {
 		case <-ctx.Done():
@@ -186,6 +189,9 @@ func (s *ScannerService) scanLocalLibraryFiles(ctx context.Context, lib *model.L
 		default:
 		}
 		if info.isDir {
+			if path != rootPath && isAuxiliaryMediaFolder(filepath.Base(path)) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(path))
@@ -260,6 +266,11 @@ func (s *ScannerService) IngestPath(ctx context.Context, libraryID, path string)
 	}
 	if err := s.resolveLocalLibraryRootPath(ctx, lib, root); err != nil {
 		return false, err
+	}
+	// watcher 的事件路径不走整库遍历，附属资源目录的排除规则要在这里再判一次，
+	// 否则同步/下载工具新增一个 fanart 指针照样会被当成新影片入库。
+	if pathSitsInAuxiliaryFolder(path, root.Path) {
+		return false, nil
 	}
 	fi, err := os.Stat(path)
 	if err != nil || fi.IsDir() {
