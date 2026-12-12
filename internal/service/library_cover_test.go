@@ -44,7 +44,7 @@ func decodeJPEG(t *testing.T, data []byte) image.Image {
 }
 
 // TestComposeLibraryCoverSplitsIntoSideBySideColumns 保证多张海报是竖切成
-// 左右分栏（左→右顺序），而不是 2×2 田字格。
+// 左右分栏（左→右顺序），而不是 2×2 田字格；最多三栏（左中右）。
 func TestComposeLibraryCoverSplitsIntoSideBySideColumns(t *testing.T) {
 	images := [][]byte{
 		solidJPEG(t, color.RGBA{R: 220, A: 255}, 200, 300),
@@ -60,17 +60,16 @@ func TestComposeLibraryCoverSplitsIntoSideBySideColumns(t *testing.T) {
 	if img.Bounds().Dx() != 480 || img.Bounds().Dy() != 270 {
 		t.Fatalf("size = %v, want 480x270", img.Bounds())
 	}
-	// 四张图 → 四条竖栏；同一栏从顶部到底部颜色一致（竖切，不是上下分割）。
+	// 三张图 → 三条竖栏（第四张不入画）；同一栏从顶部到底部颜色一致。
 	y := img.Bounds().Dy() / 2
 	checks := []struct {
 		name     string
 		x        int
 		dominant func(color.RGBA) bool
 	}{
-		{"column 1 red", 60, func(c color.RGBA) bool { return c.R > c.G+40 && c.R > c.B+40 }},
-		{"column 2 green", 180, func(c color.RGBA) bool { return c.G > c.R+40 && c.G > c.B+40 }},
-		{"column 3 blue", 300, func(c color.RGBA) bool { return c.B > c.R+40 && c.B > c.G+40 }},
-		{"column 4 yellow", 420, func(c color.RGBA) bool { return c.R > c.B+40 && c.G > c.B+40 }},
+		{"column 1 red", 80, func(c color.RGBA) bool { return c.R > c.G+40 && c.R > c.B+40 }},
+		{"column 2 green", 240, func(c color.RGBA) bool { return c.G > c.R+40 && c.G > c.B+40 }},
+		{"column 3 blue", 400, func(c color.RGBA) bool { return c.B > c.R+40 && c.B > c.G+40 }},
 	}
 	for _, check := range checks {
 		for _, yy := range []int{2, y, img.Bounds().Dy() - 3} {
@@ -138,10 +137,10 @@ func TestLibraryCoverCanvasKeepsSixteenByNine(t *testing.T) {
 		checkRatio bool
 	}{
 		{0, 0, 480, 270, true},
-		{640, 480, 640, 360, true},   // 4:3 盒子 → 装进 16:9
-		{2000, 0, 1920, 1080, true},  // 超上限 → 夹紧
-		{40, 0, 96, 54, true},        // 低于下限 → 抬到最小宽度
-		{0, 540, 960, 540, false},    // 只给高度 → 按 16:9 推宽度
+		{640, 480, 640, 360, true},  // 4:3 盒子 → 装进 16:9
+		{2000, 0, 1920, 1080, true}, // 超上限 → 夹紧
+		{40, 0, 96, 54, true},       // 低于下限 → 抬到最小宽度
+		{0, 540, 960, 540, false},   // 只给高度 → 按 16:9 推宽度
 	}
 	for _, tc := range cases {
 		w, h := libraryCoverCanvas(tc.inW, tc.inH)
@@ -331,5 +330,145 @@ func TestLibraryCoverSourcesForLibrarySkipsCustomCover(t *testing.T) {
 	}
 	if _, blank := LibraryCoverSourcesForLibrary(t.Context(), svc.repo, "missing"); blank != nil {
 		t.Fatalf("unknown library should return nil, got %#v", blank)
+	}
+}
+
+// TestComposeLibraryCoverSkipsWidePosters 保证横版海报不纳入封面：
+// 中间夹着的横版（16:9）必须被跳过，三栏只用竖版，位置依次对应后三张竖图。
+func TestComposeLibraryCoverSkipsWidePosters(t *testing.T) {
+	images := [][]byte{
+		solidJPEG(t, color.RGBA{R: 220, A: 255}, 1280, 720),         // 横版，应被跳过
+		solidJPEG(t, color.RGBA{G: 220, A: 255}, 200, 300),          // 竖版 1
+		solidJPEG(t, color.RGBA{R: 220, G: 220, A: 255}, 1280, 720), // 横版，应被跳过
+		solidJPEG(t, color.RGBA{B: 220, A: 255}, 200, 300),          // 竖版 2
+		solidJPEG(t, color.RGBA{G: 220, B: 220, A: 255}, 200, 300),  // 竖版 3
+	}
+	out, err := composeLibraryCover(images, 480, 270)
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	img := decodeJPEG(t, out)
+	if img.Bounds().Dx() != 480 || img.Bounds().Dy() != 270 {
+		t.Fatalf("size = %v, want 480x270", img.Bounds())
+	}
+	pixel := func(x, y int) color.RGBA {
+		r, g, b, _ := img.At(x, y).RGBA()
+		return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: 255}
+	}
+	// 三栏中心：绿（竖版 1）、蓝（竖版 2）、青（竖版 3）。
+	if got := pixel(80, 135); int(got.G) <= int(got.B)+40 || int(got.G) <= int(got.R)+40 {
+		t.Fatalf("column 1: %v, want green portrait", got)
+	}
+	if got := pixel(240, 135); int(got.B) <= int(got.R)+40 || int(got.B) <= int(got.G)+40 {
+		t.Fatalf("column 2: %v, want blue portrait", got)
+	}
+	if got := pixel(400, 135); int(got.G) <= int(got.R)+40 || int(got.B) <= int(got.R)+40 {
+		t.Fatalf("column 3: %v, want cyan portrait", got)
+	}
+	// 竖版走 crop-to-fill，顶部不应该是压暗底。
+	for _, x := range []int{80, 240, 400} {
+		top, mid := pixel(x, 3), pixel(x, 135)
+		if int(top.R)+int(top.G)+int(top.B) < int(mid.R+mid.G+mid.B)*8/10 {
+			t.Fatalf("x=%d: top %v looks like a backdrop, want poster fill", x, top)
+		}
+	}
+}
+
+// TestComposeLibraryCoverFallsBackWhenAllWide 覆盖「整库只有横版海报」：
+// 一张合格的竖版都没有时仍要出图（回退用横版），不能返回空封面。
+func TestComposeLibraryCoverFallsBackWhenAllWide(t *testing.T) {
+	images := [][]byte{
+		solidJPEG(t, color.RGBA{R: 220, A: 255}, 1920, 1080),
+		solidJPEG(t, color.RGBA{G: 220, A: 255}, 1920, 1080),
+		solidJPEG(t, color.RGBA{B: 220, A: 255}, 1920, 1080),
+	}
+	out, err := composeLibraryCover(images, 480, 270)
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	img := decodeJPEG(t, out)
+	if img.Bounds().Dx() != 480 || img.Bounds().Dy() != 270 {
+		t.Fatalf("size = %v, want 480x270", img.Bounds())
+	}
+	pixel := func(x, y int) color.RGBA {
+		r, g, b, _ := img.At(x, y).RGBA()
+		return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: 255}
+	}
+	// 回退路径是「整张缩进 + 模糊底」：正图在 y 90..180，顶部是压暗底。
+	top, mid := pixel(80, 4), pixel(80, 135)
+	if int(top.R)+int(top.G)+int(top.B) >= int(mid.R+mid.G+mid.B) {
+		t.Fatalf("top %v should be dimmer than frame %v", top, mid)
+	}
+	if int(mid.R) < 100 {
+		t.Fatalf("frame %v looks empty", mid)
+	}
+}
+
+// letterboxJPEG 生成「竖版文件里嵌一段横版画面」的图：上下是纯黑边，中间是
+// 指定颜色的横带。手机截图/录屏最常见的形态。
+func letterboxJPEG(t *testing.T, band color.Color, w, h, bandH int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	y0 := (h - bandH) / 2
+	for y := y0; y < y0+bandH && y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, band)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("encode jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestCoverContentRectTrimsLetterbox 保证「黑边内的真实画面比例」能被算出来：
+// 600x1000 的竖版文件、中间 200px 高是内容，去黑边后应是 3:1 的横图。
+func TestCoverContentRectTrimsLetterbox(t *testing.T) {
+	data := letterboxJPEG(t, color.RGBA{R: 220, A: 255}, 600, 1000, 200)
+	img, ok := decodeCoverImage(data)
+	if !ok {
+		t.Fatal("decode letterbox image")
+	}
+	rect := coverContentRect(img)
+	if got := rect.Dy(); got < 190 || got > 215 {
+		t.Fatalf("content height = %d, want ~200（黑边应被裁掉）", got)
+	}
+	if aspect := float64(rect.Dx()) / float64(rect.Dy()); aspect < 2.5 {
+		t.Fatalf("content aspect = %.2f, want > 2.5（去黑边后是横图）", aspect)
+	}
+}
+
+// TestComposeLibraryCoverSkipsLetterboxedPortrait 保证「竖版文件 + 横版内容」
+// 不会混进封面：那张图按文件比例是竖的，去黑边后才看得出是横的，必须被排除。
+func TestComposeLibraryCoverSkipsLetterboxedPortrait(t *testing.T) {
+	images := [][]byte{
+		letterboxJPEG(t, color.RGBA{R: 220, A: 255}, 600, 1000, 200), // 伪竖版，应排除
+		solidJPEG(t, color.RGBA{G: 220, A: 255}, 200, 300),
+		solidJPEG(t, color.RGBA{B: 220, A: 255}, 200, 300),
+	}
+	out, err := composeLibraryCover(images, 480, 270)
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	img := decodeJPEG(t, out)
+	pixel := func(x, y int) color.RGBA {
+		r, g, b, _ := img.At(x, y).RGBA()
+		return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: 255}
+	}
+	// 只剩两张竖版 → 两栏：x=120 绿，x=360 蓝；红（伪竖版）不该出现。
+	if got := pixel(120, 135); int(got.G) <= int(got.R)+40 || int(got.G) <= int(got.B)+40 {
+		t.Fatalf("column 1 = %v, want green", got)
+	}
+	if got := pixel(360, 135); int(got.B) <= int(got.R)+40 || int(got.B) <= int(got.G)+40 {
+		t.Fatalf("column 2 = %v, want blue", got)
+	}
+	for _, x := range []int{120, 240, 360} {
+		for _, y := range []int{20, 135, 250} {
+			got := pixel(x, y)
+			if int(got.R) > int(got.G)+60 && int(got.R) > int(got.B)+60 {
+				t.Fatalf("letterboxed red poster leaked at (%d,%d): %v", x, y, got)
+			}
+		}
 	}
 }

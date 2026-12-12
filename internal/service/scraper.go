@@ -93,6 +93,8 @@ func (s *ScraperService) EnrichOneWithOptions(ctx context.Context, m *model.Medi
 		preferLocalizedSearchTitle(candidate, candidateMatch)
 		match = candidateMatch
 		if match != nil {
+			// 记下真正命中的搜索词：tm_db_id 写入守卫要用它判断标题是否可信。
+			options.MatchQuery = candidate
 			break
 		}
 	}
@@ -126,6 +128,14 @@ func (s *ScraperService) applyProviderMatch(ctx context.Context, m *model.Media,
 }
 
 func (s *ScraperService) applyProviderMatchWithOptions(ctx context.Context, m *model.Media, lib *model.Library, match *Match, options ScrapeOptions) error {
+	// 宁可不刮，也不写错：守卫不通过就整块跳过 —— 不写任何字段、不改
+	// scrape_status、不预取海报、不发 scrape 事件，只留一条 info 日志。
+	// 只拦 tm_db_id 而放行标题/海报会留下「旧 id + 新标题」的自相矛盾行，
+	// 比完全不拦更难排查。手动重匹配 / 强制刮削（ForceRematch）在守卫内部
+	// 直接放行，行为保持不变。
+	if !s.allowMatchApply(ctx, m, match, options) {
+		return nil
+	}
 	posterCandidate := match.PosterURL
 	backdropCandidate := match.BackdropURL
 	currentPoster := m.PosterURL
@@ -225,8 +235,13 @@ func (s *ScraperService) applyProviderMatchWithOptions(ctx context.Context, m *m
 	// 演职员采集放后台：一条片常有几十人，逐人补简介会把这个请求拖到十几秒。
 	// 失败只记 warn，不影响已经写好的刮削结果（tm_db_id 已随上面的 Updates 落库）。
 	if match.TMDbID > 0 {
-		s.scheduleMediaCreditsSync(ctx, m.ID, match.TMDbID,
-			personCreditsMediaType(m.SeasonNum, m.EpisodeNum, s.determineMediaTypeForMedia(lib, m, match)))
+		s.scheduleMediaCreditsSync(ctx, PersonCreditsTarget{
+			MediaID:    m.ID,
+			TMDbID:     match.TMDbID,
+			MediaType:  personCreditsMediaType(m.SeasonNum, m.EpisodeNum, s.determineMediaTypeForMedia(lib, m, match)),
+			SeasonNum:  m.SeasonNum,
+			EpisodeNum: m.EpisodeNum,
+		})
 	}
 	if !(options.DeferEpisodeDetails && m != nil && m.EpisodeNum > 0) {
 		s.writeMediaNFOAfterScrape(ctx, m, lib)

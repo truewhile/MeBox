@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	"github.com/truewhile/MeBox/internal/config"
+	"github.com/truewhile/MeBox/internal/logredact"
 )
 
 // newLogger 根据 cfg.Logging 构建 Zap。
@@ -19,7 +20,8 @@ func newLogger(cfg *config.Config) (*zap.Logger, error) {
 
 func newLoggerWithCloser(cfg *config.Config) (*zap.Logger, func(), error) {
 	if cfg.App.Debug {
-		log, err := zap.NewDevelopment()
+		// 开发者模式同样脱敏：debug 日志里常带完整上游 URL。
+		log, err := zap.NewDevelopment(logredact.Option())
 		return log, func() {}, err
 	}
 	level := configuredLogLevel(cfg.Logging.Level)
@@ -31,8 +33,11 @@ func newLoggerWithCloser(cfg *config.Config) (*zap.Logger, func(), error) {
 	} else {
 		encoder = zapcore.NewJSONEncoder(encoderCfg)
 	}
+	// 每个 core 单独包一层脱敏（不能包在 NewTee 外面：Tee.Write 会给所有子 core
+	// 都写一遍，级别过滤只在各子 core 的 Check 里，包外面会让 warn.log 收到 info）。
+	redactedCore := func(core zapcore.Core) zapcore.Core { return logredact.WrapCore(core) }
 	cores := []zapcore.Core{
-		zapcore.NewCore(encoder, zapcore.Lock(os.Stdout), level),
+		redactedCore(zapcore.NewCore(encoder, zapcore.Lock(os.Stdout), level)),
 	}
 	var closers []func() error
 	appPath, warnPath, errorPath := logFilePaths(cfg)
@@ -41,7 +46,7 @@ func newLoggerWithCloser(cfg *config.Config) (*zap.Logger, func(), error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		cores = append(cores, zapcore.NewCore(encoder, appWriter, level))
+		cores = append(cores, redactedCore(zapcore.NewCore(encoder, appWriter, level)))
 		closers = append(closers, appWriter.Close)
 	}
 	if warnPath != "" {
@@ -49,9 +54,9 @@ func newLoggerWithCloser(cfg *config.Config) (*zap.Logger, func(), error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		cores = append(cores, zapcore.NewCore(encoder, warnWriter, zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
+		cores = append(cores, redactedCore(zapcore.NewCore(encoder, warnWriter, zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
 			return lvl == zapcore.WarnLevel && level.Enabled(lvl)
-		})))
+		}))))
 		closers = append(closers, warnWriter.Close)
 	}
 	if errorPath != "" {
@@ -59,9 +64,9 @@ func newLoggerWithCloser(cfg *config.Config) (*zap.Logger, func(), error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		cores = append(cores, zapcore.NewCore(encoder, errorWriter, zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
+		cores = append(cores, redactedCore(zapcore.NewCore(encoder, errorWriter, zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
 			return lvl >= zapcore.ErrorLevel && level.Enabled(lvl)
-		})))
+		}))))
 		closers = append(closers, errorWriter.Close)
 	}
 	closeFn := func() {
@@ -121,6 +126,7 @@ func newEmbyCompatLogger(cfg *config.Config) (*zap.Logger, func(), error) {
 		zap.AddCaller(),
 		zap.AddStacktrace(zapcore.ErrorLevel),
 		zap.ErrorOutput(zapcore.Lock(os.Stderr)),
+		logredact.Option(),
 	)
 	return log, func() { _ = writer.Close() }, nil
 }

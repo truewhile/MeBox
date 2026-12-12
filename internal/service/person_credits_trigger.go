@@ -82,41 +82,45 @@ func personCreditsMediaType(seasonNum, episodeNum int, fallback string) string {
 // syncMediaCredits 同步执行「采集演职员 + 补简介」，返回采集统计与补全人数。
 //
 // 简介补全失败不回滚关系行、也不向上抛：关系行是主结果，简介是锦上添花。
-func (s *ScraperService) syncMediaCredits(ctx context.Context, mediaID string, tmdbID int, mediaType string) (PersonSyncResult, int, error) {
+func (s *ScraperService) syncMediaCredits(ctx context.Context, target PersonCreditsTarget) (PersonSyncResult, int, error) {
 	var empty PersonSyncResult
 	if s == nil || s.persons == nil {
 		return empty, 0, nil
 	}
-	res, err := s.persons.SyncMediaCredits(ctx, mediaID, tmdbID, mediaType)
+	res, err := s.persons.SyncCredits(ctx, target)
 	if err != nil {
 		return res, 0, err
 	}
 	// 46 人 × 250ms 会把后台任务拖到十几秒，只补前 20 人。
-	enriched, enrichErr := s.persons.EnrichMediaPeople(ctx, mediaID, personCreditsEnrichLimit)
+	enriched, enrichErr := s.persons.EnrichMediaPeople(ctx, target.MediaID, personCreditsEnrichLimit)
 	if enrichErr != nil {
 		s.log.Warn("补全媒体人员简介失败",
-			zap.String("media_id", mediaID),
-			zap.Int("tmdb_id", tmdbID),
+			zap.String("media_id", target.MediaID),
+			zap.Int("tmdb_id", target.TMDbID),
 			zap.Error(enrichErr))
 	}
 	return res, enriched, nil
 }
 
 // runMediaCreditsSyncTask 是后台任务的执行体：跑完采集并打结构化日志。
-func (s *ScraperService) runMediaCreditsSyncTask(ctx context.Context, mediaID string, tmdbID int, mediaType string) {
-	res, enriched, err := s.syncMediaCredits(ctx, mediaID, tmdbID, mediaType)
+func (s *ScraperService) runMediaCreditsSyncTask(ctx context.Context, target PersonCreditsTarget) {
+	res, enriched, err := s.syncMediaCredits(ctx, target)
 	if err != nil {
 		s.log.Warn("采集媒体演职员失败",
-			zap.String("media_id", mediaID),
-			zap.Int("tmdb_id", tmdbID),
-			zap.String("media_type", mediaType),
+			zap.String("media_id", target.MediaID),
+			zap.Int("tmdb_id", target.TMDbID),
+			zap.String("media_type", target.MediaType),
+			zap.Int("season_num", target.SeasonNum),
+			zap.Int("episode_num", target.EpisodeNum),
 			zap.Error(err))
 		return
 	}
 	s.log.Debug("采集媒体演职员完成",
-		zap.String("media_id", mediaID),
-		zap.Int("tmdb_id", tmdbID),
-		zap.String("media_type", mediaType),
+		zap.String("media_id", target.MediaID),
+		zap.Int("tmdb_id", target.TMDbID),
+		zap.String("media_type", target.MediaType),
+		zap.Int("season_num", target.SeasonNum),
+		zap.Int("episode_num", target.EpisodeNum),
 		zap.Int("persons", res.Persons),
 		zap.Int("cast", res.Cast),
 		zap.Int("crew", res.Crew),
@@ -126,21 +130,24 @@ func (s *ScraperService) runMediaCreditsSyncTask(ctx context.Context, mediaID st
 // scheduleMediaCreditsSync 异步采集一条媒体的演职员，绝不阻塞调用方。
 //
 // 调用时机：刮削/手动匹配把 tm_db_id 写进媒体行之后。这里刻意不做「已有关系行
-// 就跳过」的判断——重抓时演职员表可能变短（换角、TMDb 修数据），SyncMediaCredits
-// 自带 prune，正好顺手刷新。
-func (s *ScraperService) scheduleMediaCreditsSync(ctx context.Context, mediaID string, tmdbID int, mediaType string) {
-	if s == nil || s.persons == nil || tmdbID <= 0 {
+// 就跳过」的判断——重抓时演职员表可能变短（换角、TMDb 修数据），SyncCredits
+// 自带清理，正好顺手刷新。
+//
+// target 里的 SeasonNum / EpisodeNum 必填：单集要按集采集，填 0 会退化成
+// 「整部剧的演职员写进这一集」。
+func (s *ScraperService) scheduleMediaCreditsSync(ctx context.Context, target PersonCreditsTarget) {
+	if s == nil || s.persons == nil || target.TMDbID <= 0 {
 		return
 	}
-	mediaID = strings.TrimSpace(mediaID)
-	if mediaID == "" {
+	target.MediaID = strings.TrimSpace(target.MediaID)
+	if target.MediaID == "" {
 		return
 	}
 	base := context.WithoutCancel(ctx)
 	helper.Go(s.log, "scraper.personCredits", func() {
 		taskCtx, cancel := context.WithTimeout(base, personCreditsSyncTimeout)
 		defer cancel()
-		s.runMediaCreditsSyncTask(taskCtx, mediaID, tmdbID, mediaType)
+		s.runMediaCreditsSyncTask(taskCtx, target)
 	})
 }
 
@@ -148,30 +155,30 @@ func (s *ScraperService) scheduleMediaCreditsSync(ctx context.Context, mediaID s
 //
 // 整理/重识别会重写 tm_db_id，但整季几百集共用同一个 TMDb 条目；无条件刷新会把
 // TMDb 打成狗。这里把「判空」也放进后台任务，热路径只付出一次 goroutine 的代价。
-func (s *ScraperService) scheduleMediaCreditsSyncIfMissing(ctx context.Context, mediaID string, tmdbID int, mediaType string) {
-	if s == nil || s.persons == nil || tmdbID <= 0 {
+func (s *ScraperService) scheduleMediaCreditsSyncIfMissing(ctx context.Context, target PersonCreditsTarget) {
+	if s == nil || s.persons == nil || target.TMDbID <= 0 {
 		return
 	}
-	mediaID = strings.TrimSpace(mediaID)
-	if mediaID == "" {
+	target.MediaID = strings.TrimSpace(target.MediaID)
+	if target.MediaID == "" {
 		return
 	}
 	base := context.WithoutCancel(ctx)
 	helper.Go(s.log, "scraper.personCreditsIfMissing", func() {
 		taskCtx, cancel := context.WithTimeout(base, personCreditsSyncTimeout)
 		defer cancel()
-		existing, err := s.persons.CountMediaPeople(taskCtx, mediaID)
+		existing, err := s.persons.CountMediaPeople(taskCtx, target.MediaID)
 		if err != nil {
 			s.log.Warn("检查媒体人员关系失败",
-				zap.String("media_id", mediaID),
-				zap.Int("tmdb_id", tmdbID),
+				zap.String("media_id", target.MediaID),
+				zap.Int("tmdb_id", target.TMDbID),
 				zap.Error(err))
 			return
 		}
 		if existing > 0 {
 			return
 		}
-		s.runMediaCreditsSyncTask(taskCtx, mediaID, tmdbID, mediaType)
+		s.runMediaCreditsSyncTask(taskCtx, target)
 	})
 }
 
@@ -280,12 +287,23 @@ func (s *ScraperService) BackfillMediaPeople(ctx context.Context, limit, concurr
 		concurrency = personBackfillConcurrency
 	}
 	rows := make([]mediaPeopleBackfillRow, 0, limit)
-	// NOT EXISTS 而不是 LEFT JOIN：media_people 上 (media_id) 有索引，逐行探测
-	// 比先聚合再关联省内存；GORM 会给 Model(&model.Media{}) 自动补 deleted_at 条件。
+	// 候选判定不能用「media_people 里有没有行」：NFO 入库会先写一批 cast 关系
+	// （persons.source='local'、tmdb_person_id 为空），这条媒体就会因为「已有
+	// 关系行」被永久排除，TMDb credits 一次都跑不到——没有 crew、没有人绑到
+	// TMDb、也没有头像，而且之后每次扫描都不会再被选中。
+	//
+	// 所以判定改成「没有任何一行绑到 TMDb 来源的人员」：只有 TMDb 采集（credits
+	// 或收养）写过关系才算采过。NOT EXISTS 子查询里先用 media_people(media_id)
+	// 索引探测该媒体的关系行，再按 persons 主键 JOIN，不对 persons / media_people
+	// 做全表扫描；写成 `person_id IN (SELECT ...)` 会让 SQLite 走逐行子查询。
 	err := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
 		Select("id, tm_db_id, season_num, episode_num").
 		Where("scrape_status = ? AND tm_db_id > 0", "matched").
-		Where("NOT EXISTS (SELECT 1 FROM media_people WHERE media_people.media_id = media.id)").
+		Where(`NOT EXISTS (
+			SELECT 1 FROM media_people AS mp
+			JOIN persons AS p ON p.id = mp.person_id
+			WHERE mp.media_id = media.id AND p.source = ?
+		)`, model.PersonSourceTMDB).
 		Order("year DESC, id ASC").
 		Limit(limit).
 		Scan(&rows).Error
@@ -308,7 +326,13 @@ func (s *ScraperService) BackfillMediaPeople(ctx context.Context, limit, concurr
 			defer wg.Done()
 			defer func() { <-sem }()
 			mediaType := personCreditsMediaType(row.SeasonNum, row.EpisodeNum, "")
-			res, syncErr := s.persons.SyncMediaCredits(ctx, row.ID, row.TMDbID, mediaType)
+			res, syncErr := s.persons.SyncCredits(ctx, PersonCreditsTarget{
+				MediaID:    row.ID,
+				TMDbID:     row.TMDbID,
+				MediaType:  mediaType,
+				SeasonNum:  row.SeasonNum,
+				EpisodeNum: row.EpisodeNum,
+			})
 			if syncErr != nil {
 				s.log.Warn("补采媒体演职员失败",
 					zap.String("media_id", row.ID),
@@ -376,7 +400,13 @@ func (s *ScraperService) RefreshMediaPeople(ctx context.Context, mediaID string)
 		return out, ErrMediaWithoutTMDbID
 	}
 	mediaType := personCreditsMediaType(media.SeasonNum, media.EpisodeNum, "")
-	res, enriched, err := s.syncMediaCredits(ctx, media.ID, media.TMDbID, mediaType)
+	res, enriched, err := s.syncMediaCredits(ctx, PersonCreditsTarget{
+		MediaID:    media.ID,
+		TMDbID:     media.TMDbID,
+		MediaType:  mediaType,
+		SeasonNum:  media.SeasonNum,
+		EpisodeNum: media.EpisodeNum,
+	})
 	out.Synced = res.Persons
 	out.Relations = res.Cast + res.Crew
 	out.Enriched = enriched
@@ -406,5 +436,11 @@ func (o *OrganizerService) schedulePersonSyncForReclassifiedPath(ctx context.Con
 	if err != nil || row.TMDbID <= 0 {
 		return
 	}
-	o.scraper.scheduleMediaCreditsSyncIfMissing(ctx, row.ID, row.TMDbID, personCreditsMediaType(row.SeasonNum, row.EpisodeNum, ""))
+	o.scraper.scheduleMediaCreditsSyncIfMissing(ctx, PersonCreditsTarget{
+		MediaID:    row.ID,
+		TMDbID:     row.TMDbID,
+		MediaType:  personCreditsMediaType(row.SeasonNum, row.EpisodeNum, ""),
+		SeasonNum:  row.SeasonNum,
+		EpisodeNum: row.EpisodeNum,
+	})
 }

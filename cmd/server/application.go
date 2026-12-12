@@ -42,6 +42,9 @@ func newApplication() (*application, error) {
 	if err != nil {
 		return nil, fmt.Errorf("logger init failed: %w", err)
 	}
+	// 服务层有拿不到 *zap.Logger 的包级函数（例如本地头像 id 索引的降级日志），
+	// 它们走 zap.L()；把应用 logger 接到全局，这类诊断日志才不会落进空实现。
+	zap.ReplaceGlobals(logger)
 
 	app := &application{
 		cfg:        cfg,
@@ -128,12 +131,17 @@ func (a *application) start() error {
 		a.logger.Warn("refresh token auth session backfill failed", zap.Error(err))
 	} else if bound > 0 {
 		a.logger.Info("refresh tokens bound to auth sessions", zap.Int("token_count", bound))
+	// 一次性回填关系行的 TMDb 人员 ID：关系行是在人员还没有 tmdb id 时写入的，
+	// 收养之后没人回写，media_people.tmdb_person_id 会永远停在 0。
+	if updated, err := a.services.BackfillMediaPersonTMDBIDs(context.Background()); err != nil {
+		a.logger.Warn("media_people tmdb_person_id backfill failed", zap.Error(err))
+	} else if updated > 0 {
+		a.logger.Info("media_people tmdb_person_id backfilled", zap.Int("rows", updated))
 	}
 
 	if err := a.services.Auth.SeedAdmin(context.Background()); err != nil {
 		a.logger.Warn("seed admin failed", zap.Error(err))
 	}
-
 	router := buildRouter(a.cfg, a.logger, a.embyCompatLogger, a.services)
 	a.serverManager = newServerManager(a.cfg, a.logger, router)
 	a.services.ReloadHTTPServer = a.serverManager.Reload

@@ -138,7 +138,15 @@ func (n *nfoFloat) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	return nil
 }
 
+// nfoActor 是 NFO <actor> 的一条记录。
+//
+// TMDbID / Thumb 是 Emby / Jellyfin / tinyMediaManager 生成的 NFO 会带的两项：
+// 有了它们，演员行可以直接绑到 TMDb 身份并拿到头像，不必再等一次 credits 采集。
+// TMDbID 用 nfoInt 而不是裸 int64：<tmdbid> 可能是空、none 或非数字，裸 int64
+// 会让整份 NFO 解析失败（encoding/xml 报错即整份元数据丢弃），nfoInt 退化成 0。
 type nfoActor struct {
-	Name string `xml:"name"`
-	Role string `xml:"role"`
+	Name   string `xml:"name"`
+	Role   string `xml:"role"`
+	TMDbID nfoInt `xml:"tmdbid"`
+	Thumb  string `xml:"thumb"`
 }

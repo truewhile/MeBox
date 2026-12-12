@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,6 +92,63 @@ func TestProductionLoggerDefaultsToWarnInAppLog(t *testing.T) {
 	}
 	if !strings.Contains(appLog, "warning should be stored") {
 		t.Fatalf("default logger should store warn: %s", appLog)
+	}
+}
+
+// 生产样本回归：带 api_key 的上游错误（Go 的 *url.Error 会带上整条 URL）
+// 落到 app.log/warn.log 时必须已打码，且级别分文件的行为不变。
+func TestProductionLoggerRedactsSecretsInErrorFields(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{}
+	cfg.App.DataDir = dir
+	cfg.Logging.Level = "info"
+	cfg.Logging.Format = "json"
+	cfg.Logging.OutputPath = filepath.Join(dir, "logs")
+	cfg.Logging.EnableRotation = true
+	cfg.Logging.MaxSizeMB = 1
+	cfg.Logging.MaxBackups = 2
+
+	log, closeFn, err := newLoggerWithCloser(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFn()
+
+	err = fmt.Errorf(`fetch tmdb details 254750: Get "https://api.tmdb.org/3/tv/254750?api_key=8f14e45fceea167a5a36dedd4bea2543&append_to_response=credits": %w`, context.DeadlineExceeded)
+	log.Warn("补采媒体演职员失败",
+		zap.String("media_id", "abc"),
+		zap.Int("tmdb_id", 254750),
+		zap.String("media_type", "tv"),
+		zap.Error(err))
+	log.Info("info should not leak", zap.String("u", "https://x/y?token=info-secret"))
+	_ = log.Sync()
+
+	warnBytes, readErr := os.ReadFile(filepath.Join(dir, "logs", "warn.log"))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	appBytes, readErr := os.ReadFile(filepath.Join(dir, "logs", "app.log"))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	warnLog, appLog := string(warnBytes), string(appBytes)
+
+	for _, leaked := range []string{"8f14e45fceea167a5a36dedd4bea2543", "info-secret"} {
+		if strings.Contains(warnLog, leaked) || strings.Contains(appLog, leaked) {
+			t.Fatalf("密钥 %q 落盘未脱敏: warn=%s app=%s", leaked, warnLog, appLog)
+		}
+	}
+	if !strings.Contains(warnLog, "api_key=***") {
+		t.Fatalf("键名/占位符丢失: %s", warnLog)
+	}
+	for _, keep := range []string{"254750", "append_to_response=credits", "media_type"} {
+		if !strings.Contains(warnLog, keep) {
+			t.Fatalf("排查信息 %q 丢失: %s", keep, warnLog)
+		}
+	}
+	// 级别路由回归：info 不该进 warn.log
+	if strings.Contains(warnLog, "info should not leak") {
+		t.Fatalf("warn.log 收到了 info: %s", warnLog)
 	}
 }
 

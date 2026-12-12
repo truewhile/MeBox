@@ -2,6 +2,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 
 import { useAuthStore } from '../stores/auth'
 import { MediaDetailBackdrop } from './MediaDetailArtwork'
+import { MediaDetailPhotos } from './MediaDetailPhotos'
 import {
   MediaDetailBackButton,
   MediaDetailDialogs,
@@ -45,6 +46,11 @@ export function MediaDetailPage() {
         onExportNFO={detail.exportNFO}
         onDelete={detail.deleteMedia}
       />
+
+      {/* 剧照墙：没有剧照时组件自己返回 null，不占位。 */}
+      <div className="relative z-10 px-6 pb-2 sm:px-10">
+        <MediaDetailPhotos media={media} />
+      </div>
 
       {detail.hasEpisodes && (
         <div className="relative z-10 px-6 pb-8 sm:px-10 space-y-6">
