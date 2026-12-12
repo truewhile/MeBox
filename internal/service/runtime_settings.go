@@ -112,6 +112,11 @@ func ApplyRuntimeSetting(cfg *config.Config, key, value string) {
 		cfg.App.SSLCertPath = strings.TrimSpace(value)
 	case "https.key_path":
 		cfg.App.SSLKeyPath = strings.TrimSpace(value)
+	// media.person_avatar_dir 是「本地人物头像目录」。handler 每次请求现读
+	// svc.Cfg.Media.PersonAvatarDir（internal/handler/person.go:95），所以这里
+	// 只改 cfg 就即时生效，不需要重建任何组件；空值表示关闭本地兜底。
+	case "media.person_avatar_dir", "person_avatar_dir":
+		cfg.Media.PersonAvatarDir = value
 	case "cache.images_max_size_mb":
 		if n, err := strconv.Atoi(value); err == nil {
 			if n < 0 {

@@ -34,6 +34,9 @@ type PersonView struct {
 	Gender       int     `json:"gender"`
 	Popularity   float64 `json:"popularity"`
 	KnownFor     string  `json:"known_for,omitempty"`
+	// TMDBPersonID 供本地头像按 id 匹配：名字会撞车（同名不同人）、译名会分错桶，
+	// 只有 id 能唯一定位。0 表示这条人员没有 TMDb 来源。
+	TMDBPersonID int64 `json:"tmdb_person_id,omitempty"`
 }
 
 // PersonCreditView 是人员作品表的一行。
@@ -238,6 +241,7 @@ func personView(row model.Person) PersonView {
 		ID:           row.ID,
 		Name:         row.Name,
 		OriginalName: row.OriginalName,
+		TMDBPersonID: row.TMDBPersonID,
 		ProfileURL:   row.ProfileURL,
 		Overview:     row.Overview,
 		Birthday:     row.Birthday,

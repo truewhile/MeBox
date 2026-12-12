@@ -105,16 +105,34 @@ func (s *StreamService) ServeFileWithCloudMode(w http.ResponseWriter, r *http.Re
 			InvalidateMediaLinkCache(m)
 		}
 		if direct, ok := s.resolveDirectPlayTargetURL(r, strmURL); ok {
+			guarded, safe := guardLoopbackRedirect(direct)
+			if !safe {
+				return s.respondLoopbackUnavailable(w, strmURL, "resolved_target_is_loopback", "disabled", nil)
+			}
 			setCloudRedirectNoStore(w)
-			http.Redirect(w, r, direct, http.StatusFound)
+			http.Redirect(w, r, guarded, http.StatusFound)
 			return nil
+		}
+		// 指向本机 OpenList 端点（.strm 里固化了回环地址 + OpenList 端口）的
+		// 目标只有本机自己可达：直接 302 出去，局域网客户端会去连自己的回环口，
+		// 必然失败。这里先在服务端换到 CDN 直链，换不到再退回服务端代理
+		// （见 serveLoopbackPlaybackTarget）。
+		if handled, err := s.serveLoopbackPlaybackTarget(w, r, strmURL); handled {
+			return err
 		}
 		// 云盘播放 URL 先规范化为相对路径，免疫扫描时固化的旧 host；
 		// 指向别的 MeBox 实例的地址保持原样，按第三方直链透传。
 		target := normalizeCloudPlayTarget(r.Context(), s.repo, s.cfg, r, strmURL)
 		target = withAuthTokenForInternalRedirect(target, r, PublicServerURL(r.Context(), s.repo, s.cfg))
+		final := absoluteInternalRedirect(target, r)
+		guarded, safe := guardLoopbackRedirect(final)
+		if !safe {
+			// 走到这里说明目标仍指向回环（端口不在配置端点里、或本机别名）：
+			// 不能下发，也不能像 v1 那样改写成请求 host（必然 404）。
+			return s.respondLoopbackUnavailable(w, strmURL, "redirect_target_is_loopback", "disabled", nil)
+		}
 		setCloudRedirectNoStore(w)
-		http.Redirect(w, r, absoluteInternalRedirect(target, r), http.StatusFound)
+		http.Redirect(w, r, guarded, http.StatusFound)
 		return nil
 	}
 	pathLower := strings.ToLower(strings.TrimSpace(m.Path))

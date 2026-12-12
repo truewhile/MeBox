@@ -57,6 +57,71 @@ func (s *AuthService) SetAuthSessionService(sessions *AuthSessionService) {
 	s.sessionSvc = sessions
 }
 
+// LoginSessionDeviceID 是网页 / Emby 兼容层等「没有独立设备标识」的登录创建
+// 认证会话时使用的设备标识。移动端登录使用 App 自己生成的 device_id。
+const LoginSessionDeviceID = "web"
+
+// sessionService 返回会话服务；构建器没有注入时按当前仓储临时构造一个。
+// 会话服务无状态，临时构造与注入的实例行为一致。
+func (s *AuthService) sessionService() *AuthSessionService {
+	if s == nil {
+		return nil
+	}
+	if s.sessionSvc != nil {
+		return s.sessionSvc
+	}
+	if s.repo == nil {
+		return nil
+	}
+	return NewAuthSessionService(s.log, s.repo)
+}
+
+// issueLoginTokens 先为这次登录创建认证会话，再把刷新令牌绑定到该会话。
+//
+// 次序很重要：令牌必须先有会话再签发，否则刷新令牌的 auth_session_id 为空，
+// 「按设备 / 按会话批量登出」就无从下手（历史数据正是这个状态）。
+// 会话创建失败不阻断登录——SQLite 写锁期间登录必须可用；此时退回没有会话
+// 关联的令牌，与历史兼容路径一致，只记一条 warn。
+func (s *AuthService) issueLoginTokens(ctx context.Context, u *model.User, bestEffort bool) (*TokenPair, error) {
+	sessionID := ""
+	sessions := s.sessionService()
+	if sessions != nil {
+		session, err := sessions.Create(ctx, CreateAuthSessionInput{
+			UserID:     u.ID,
+			DeviceID:   LoginSessionDeviceID,
+			ClientName: "Web",
+		})
+		if err != nil {
+			if s.log != nil {
+				s.log.Warn("create login auth session failed; issuing token without session",
+					zap.String("user_id", u.ID), zap.Error(err))
+			}
+		} else {
+			sessionID = session.ID
+			// 「最大同时登录终端」按设备标识裁剪；网页登录共用同一个标识，
+			// 与历史口径一致（移动端每台设备各自独立，不受影响）。
+			if err := sessions.EnforceDeviceLimit(ctx, u.ID, LoginSessionDeviceID, maxActiveLoginClients(ctx, s.repo)); err != nil && s.log != nil {
+				s.log.Warn("enforce login session limit failed", zap.String("user_id", u.ID), zap.Error(err))
+			}
+		}
+	}
+
+	var (
+		pair *TokenPair
+		err  error
+	)
+	if bestEffort {
+		pair, err = s.tokenSvc.IssuePairBestEffortForSession(ctx, u.ID, u.Role, u.Tier, sessionID)
+	} else {
+		pair, err = s.tokenSvc.IssuePairForSession(ctx, u.ID, u.Role, u.Tier, sessionID)
+	}
+	if err != nil && sessionID != "" && sessions != nil {
+		// 令牌签发失败时回收会话，避免留下永远无法使用的会话记录。
+		_ = sessions.Revoke(ctx, sessionID)
+	}
+	return pair, err
+}
+
 // Common service-level errors.
 var (
 	ErrInvalidCredentials = errors.New("invalid username or password")
@@ -152,8 +217,8 @@ func (s *AuthService) Register(ctx context.Context, username, password string) (
 	}
 	// 自动为新用户创建默认权限
 	_, _ = s.permissionSvc.EnsureForUser(ctx, u.ID)
-	// 签发令牌对
-	tokens, err := s.tokenSvc.IssuePair(ctx, u.ID, u.Role, u.Tier)
+	// 签发令牌对（先建会话，刷新令牌归属这次注册登录）
+	tokens, err := s.issueLoginTokens(ctx, u, false)
 	if err != nil {
 		return u, nil, nil // 用户已创建，令牌签发失败不影响注册成功
 	}
@@ -172,8 +237,8 @@ func (s *AuthService) Login(ctx context.Context, username, password string) (*Lo
 	if err != nil {
 		return nil, err
 	}
-	// 签发令牌对
-	tokens, err := s.tokenSvc.IssuePairBestEffort(ctx, u.ID, u.Role, u.Tier)
+	// 签发令牌对：先建认证会话，刷新令牌绑定到这次登录
+	tokens, err := s.issueLoginTokens(ctx, u, true)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +287,11 @@ func (s *AuthService) touchLoginBestEffort(userID string) {
 }
 
 // ChangePassword updates the user password if the old one matches.
-func (s *AuthService) ChangePassword(ctx context.Context, userID, oldPwd, newPwd string) error {
+//
+// 改密成功后，该用户其他登录会话与名下刷新令牌全部撤销（keepSessionID 保留，
+// 通常是正在执行改密的这次登录）。密码变了，用旧密码换来的令牌就不该继续
+// 有效。
+func (s *AuthService) ChangePassword(ctx context.Context, userID, keepSessionID, oldPwd, newPwd string) error {
 	if strings.TrimSpace(newPwd) == "" || len(newPwd) < 6 {
 		return errors.New("new password must be at least 6 characters")
 	}
@@ -240,7 +309,10 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID, oldPwd, newPwd
 	if err != nil {
 		return err
 	}
-	return s.repo.User.UpdatePassword(ctx, userID, hash)
+	if err := s.repo.User.UpdatePassword(ctx, userID, hash); err != nil {
+		return err
+	}
+	return s.revokeSessionsExcept(ctx, userID, keepSessionID)
 }
 
 // ResetPassword lets an administrator set a new password without knowing the
@@ -263,7 +335,22 @@ func (s *AuthService) ResetPassword(ctx context.Context, userID, newPwd string) 
 	if err != nil {
 		return err
 	}
-	return s.repo.User.UpdatePassword(ctx, userID, hash)
+	if err := s.repo.User.UpdatePassword(ctx, userID, hash); err != nil {
+		return err
+	}
+	// 管理员重置密码等于吊销该用户的登录凭证：全部会话与刷新令牌作废。
+	return s.revokeSessionsExcept(ctx, userID, "")
+}
+
+// revokeSessionsExcept 撤销该用户除 keepSessionID 以外的全部认证会话；
+// 会话撤销时其名下的刷新令牌一并作废（见 AuthSessionService.Revoke）。
+// keepSessionID 为空表示全部撤销。
+func (s *AuthService) revokeSessionsExcept(ctx context.Context, userID, keepSessionID string) error {
+	sessions := s.sessionService()
+	if sessions == nil {
+		return nil
+	}
+	return sessions.RevokeByUserExcept(ctx, userID, keepSessionID)
 }
 
 // VerifyPassword checks a user's current password without mutating account
@@ -376,7 +463,7 @@ func (s *AuthService) LoginWithTemporaryPassword(ctx context.Context, username, 
 	if s.tokenSvc == nil {
 		return nil, errors.New("token service unavailable")
 	}
-	tokens, err := s.tokenSvc.IssuePair(ctx, user.ID, user.Role, user.Tier)
+	tokens, err := s.issueLoginTokens(ctx, user, false)
 	if err != nil {
 		return nil, err
 	}

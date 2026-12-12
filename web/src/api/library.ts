@@ -42,6 +42,12 @@ export interface LibraryRootInput {
   sort_order?: number
 }
 
+/** 详情页剧照墙的一项：服务端算好的同源地址，index 与列表顺序一致。 */
+export interface MediaPhoto {
+  name: string
+  url: string
+}
+
 export interface ManualScrapeCandidate {
   source: string
   media_type?: string
@@ -306,6 +312,11 @@ export const mediaAPI = {
   getEpisodes: (id: string) =>
     api.get<{ items: Media[]; total: number }>(`/media/${id}/episodes`).then((r) => r.data),
 
+  /** 剧照墙：目录里的 extrafanart / <stem>-fanart.jpg，没有时返回空数组。 */
+  photos: (id: string) =>
+    api
+      .get<{ items: MediaPhoto[] }>(`/media/${id}/photos`)
+      .then((r) => r.data.items ?? []),
 
   updateMetadata: (id: string, payload: MediaMetadataUpdate) =>
     api.patch<Media>(`/media/${id}/metadata`, payload, { timeout: LONG_REQUEST_TIMEOUT }).then((r) => r.data),

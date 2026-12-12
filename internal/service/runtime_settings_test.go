@@ -60,3 +60,41 @@ func TestApplyRuntimeSettingMemoryCacheLimit(t *testing.T) {
 		t.Fatalf("memory cache limit should clamp to 4096, got %d", cfg.Cache.MemoryMaxSizeMB)
 	}
 }
+
+// TestApplyRuntimeSettingPersonAvatarDir 覆盖 media.person_avatar_dir 的启用通道：
+// 这个键以前只能从配置文件 / 环境变量读，写进 settings 表不生效，导致
+// /api/persons/:id/image 对「无 profile_url 但本地有图」的人一律 404。
+func TestApplyRuntimeSettingPersonAvatarDir(t *testing.T) {
+	cfg := &config.Config{}
+
+	ApplyRuntimeSetting(cfg, "media.person_avatar_dir", "  /tmp/people  ")
+	if cfg.Media.PersonAvatarDir != "/tmp/people" {
+		t.Fatalf("person avatar dir = %q, want /tmp/people", cfg.Media.PersonAvatarDir)
+	}
+
+	// 别名：不带 media. 前缀也要生效，与其它键的别名风格保持一致。
+	ApplyRuntimeSetting(cfg, "person_avatar_dir", "/tmp/alias")
+	if cfg.Media.PersonAvatarDir != "/tmp/alias" {
+		t.Fatalf("alias person_avatar_dir should apply, got %q", cfg.Media.PersonAvatarDir)
+	}
+
+	// 空值 = 关闭本地兜底（恢复默认行为），不能保留上一次的值。
+	ApplyRuntimeSetting(cfg, "media.person_avatar_dir", "")
+	if cfg.Media.PersonAvatarDir != "" {
+		t.Fatalf("empty value should disable local fallback, got %q", cfg.Media.PersonAvatarDir)
+	}
+}
+
+// TestApplyRuntimeSettingUnknownKeyKeepsPersonAvatarDir 防误伤：无关键（含前缀
+// 相同的近义键）不得改动 PersonAvatarDir。
+func TestApplyRuntimeSettingUnknownKeyKeepsPersonAvatarDir(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Media.PersonAvatarDir = "/tmp/people"
+
+	for _, key := range []string{"media", "media.unknown_key", "person.avatar_dir", "media.person_avatar"} {
+		ApplyRuntimeSetting(cfg, key, "/tmp/other")
+		if cfg.Media.PersonAvatarDir != "/tmp/people" {
+			t.Fatalf("key %q must not touch person avatar dir, got %q", key, cfg.Media.PersonAvatarDir)
+		}
+	}
+}

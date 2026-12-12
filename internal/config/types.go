@@ -163,6 +163,11 @@ type MediaConfig struct {
 	MoviesDir string `mapstructure:"movies_dir"`
 	TVDir     string `mapstructure:"tv_dir"`
 	AnimeDir  string `mapstructure:"anime_dir"`
+	// PersonAvatarDir 是可选的「本地人物头像目录」。配置后，人员接口在远程
+	// profile_url 取不到图时，会按「名字-tmdb-」在 <目录>/<首字>/<名字>-tmdb-<id>/
+	// 下找 folder.jpg|jpeg|png。留空表示不启用本地兜底（默认）。
+	// 典型用途：从已有 Emby 实例迁移时，直接指向它的 metadata/people 目录。
+	PersonAvatarDir string `mapstructure:"person_avatar_dir"`
 }
 
 // AIConfig 配置可选的 LLM 提供者。

@@ -185,9 +185,19 @@ func (s *TokenService) storeRefreshToken(ctx context.Context, rt *model.RefreshT
 }
 
 func (s *TokenService) maxActiveRefreshTokens(ctx context.Context) int {
-	cfg := loadBotConfig(ctx, s.repo)
+	return maxActiveLoginClients(ctx, s.repo)
+}
+
+// maxActiveLoginClients 返回「最大同时登录终端」配置值，未配置时取默认值。
+// 登录建会话（AuthService）与刷新令牌裁剪（TokenService）共用同一口径。
+func maxActiveLoginClients(ctx context.Context, repo *repository.Container) int {
+	fallback := defaultBotConfig().MaxLoggedClients
+	if repo == nil {
+		return fallback
+	}
+	cfg := loadBotConfig(ctx, repo)
 	if cfg.MaxLoggedClients < 1 {
-		return defaultBotConfig().MaxLoggedClients
+		return fallback
 	}
 	return cfg.MaxLoggedClients
 }
@@ -258,7 +268,7 @@ func (s *TokenService) refreshOnce(ctx context.Context, tokenHash string) (*Toke
 		if !ok || !s.currentTime().Before(pending.ExpiresAt) {
 			// 也可能是「刚轮换完但从未落库」的令牌（同上，行本身不存在），
 			// 宽限期内同样幂等复用。
-			if pair, reused := s.reusedRotation(tokenHash, ""); reused {
+			if pair, reused := s.reusedRotation(tokenHash, "", ""); reused {
 				return pair, nil
 			}
 			return nil, ErrInvalidRefreshToken
@@ -288,7 +298,7 @@ func (s *TokenService) refreshOnce(ctx context.Context, tokenHash string) (*Toke
 		}
 		// 刚被轮换过的 token 在宽限期内允许幂等复用，避免并发/重试的
 		// 客户端拿到 revoked 401 后清空整个会话。
-		if pair, ok := s.reusedRotation(tokenHash, rt.UserID); ok {
+		if pair, ok := s.reusedRotation(tokenHash, rt.UserID, rt.AuthSessionID); ok {
 			return pair, nil
 		}
 		return nil, ErrTokenRevoked
@@ -335,7 +345,7 @@ func (s *TokenService) refreshOnce(ctx context.Context, tokenHash string) (*Toke
 	}
 	// 必须在结束 flight 之前记住本次轮换：否则等待中的请求会在 flight 与
 	// 复用表之间的空档里查不到记录，把并发刷新误判为 revoked。
-	s.rememberRotation(tokenHash, user.ID, pair)
+	s.rememberRotation(tokenHash, user.ID, rt.AuthSessionID, pair)
 	return pair, nil
 }
 

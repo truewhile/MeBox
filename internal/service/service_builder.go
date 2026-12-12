@@ -179,6 +179,9 @@ func (b *serviceContainerBuilder) initContentServices() {
 	// 播放链路：/Videos/{id}/stream 与 /api/stream/{id} 在服务端完成换链后直接
 	// 302 到最终直链，客户端少跟随一次 302（高延迟线路上省一个往返）。
 	b.c.Stream.SetStrmPlayTargetResolver(b.c.Strm.ResolvePlayTargetWithUA)
+	// 回环/内网播放目标（.strm 里写死了 http://localhost:5244/d/…）换不到 CDN
+	// 直链时由服务端转发，客户端只访问 MeBox 自己的地址。
+	b.c.Stream.SetStrmDirectProxy(b.c.Strm.ProxyDirect)
 	// 弹幕识别需要把远程 Emby 条目解析为 Media 元数据及可拉取前 16MB 的直链 URL。
 	if b.c.EmbyRemote != nil {
 		b.c.Danmaku.SetRemoteMediaResolver(b.resolveDanmakuRemoteMedia)

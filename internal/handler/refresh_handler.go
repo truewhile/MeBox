@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
+	"github.com/truewhile/MeBox/internal/middleware"
 	"github.com/truewhile/MeBox/internal/service"
 )
 
@@ -45,7 +46,10 @@ func (h *RefreshHandler) RefreshToken(c *gin.Context) {
 			c.JSON(http.StatusUnauthorized, gin.H{"code": 40101, "message": "invalid refresh token", "data": nil})
 		case service.ErrTokenExpired:
 			c.JSON(http.StatusUnauthorized, gin.H{"code": 40102, "message": "refresh token expired", "data": nil})
-		case service.ErrTokenRevoked:
+		case service.ErrTokenRevoked,
+			service.ErrAuthSessionRevoked,
+			service.ErrAuthSessionExpired,
+			service.ErrAuthSessionRequired:
 			c.JSON(http.StatusUnauthorized, gin.H{"code": 40103, "message": "refresh token revoked", "data": nil})
 		case service.ErrUserInactive:
 			c.JSON(http.StatusForbidden, gin.H{"code": 40302, "message": "user account is disabled", "data": nil})
@@ -72,6 +76,9 @@ func (h *RefreshHandler) RefreshToken(c *gin.Context) {
 
 // Logout 登出当前用户。
 // POST /api/auth/logout
+//
+// 该路由当前未挂载（网页登出走 /api/me/logout）；保留实现并同样按会话撤销，
+// 避免将来挂载时退化成「一个设备登出、全账号下线」。
 func (h *RefreshHandler) Logout(c *gin.Context) {
 	clearAccessTokenCookie(c)
 	userID := c.GetString("ctx_user_id")
@@ -80,7 +87,13 @@ func (h *RefreshHandler) Logout(c *gin.Context) {
 		return
 	}
 
-	if err := h.svc.Auth.Logout(c.Request.Context(), userID); err != nil {
+	var err error
+	if sessionID := c.GetString(middleware.CtxAuthSessionID); sessionID != "" {
+		err = h.svc.Auth.LogoutSession(c.Request.Context(), userID, sessionID)
+	} else {
+		err = h.svc.Auth.Logout(c.Request.Context(), userID)
+	}
+	if err != nil {
 		h.log.Warn("logout failed", zap.Error(err), zap.String("user_id", userID))
 	}
 

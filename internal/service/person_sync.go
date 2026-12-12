@@ -69,86 +69,184 @@ var tmdbMainCrewJobSet = map[string]struct{}{
 	"producer":   {},
 }
 
+// PersonCreditsTarget 描述一条待采集演职员的媒体。
+//
+// SeasonNum / EpisodeNum 只对剧集有意义：EpisodeNum > 0 表示这行是「单集」，
+// 采集必须走该集的 credits；整剧级媒体（EpisodeNum == 0）才用 aggregate_credits。
+// 这不是性能取舍而是数据正确性：整剧汇总写进单集，一集能落上千行，Emby 的
+// 剧集详情页会显示整部剧的演员表。
+type PersonCreditsTarget struct {
+	MediaID    string
+	TMDbID     int
+	MediaType  string
+	SeasonNum  int
+	EpisodeNum int
+}
+
 // SyncMediaCredits 拉取一条媒体的演职员并写入人员与关系行。
 //
 // 数据来源是 GetDetails 的 append_to_response=credits,aggregate_credits，
 // 和刮削元数据共用一次请求。mediaID 是 MeBox 自己的媒体主键（含虚拟 Emby id，
 // 所以是字符串）；tmdbID + mediaType 决定请求哪个端点。返回的 error 只代表
 // 网络/数据库失败，空 credits 属于正常情况（新片、纪录片），不报错。
+//
+// 这条签名不知道季集号，等价于「整剧 / 电影」。手里有 media 行的调用方应该用
+// SyncCredits + PersonCreditsTarget，否则单集会退化成整剧演职员。
 func (s *PersonSyncService) SyncMediaCredits(ctx context.Context, mediaID string, tmdbID int, mediaType string) (PersonSyncResult, error) {
+	return s.SyncCredits(ctx, PersonCreditsTarget{MediaID: mediaID, TMDbID: tmdbID, MediaType: mediaType})
+}
+
+// SyncCredits 按目标媒体的季集号选数据源、落库并清理旧关系。
+//
+// 单集与整剧走两条路：
+//   - 单集（EpisodeNum > 0）：只请求该集的 credits；拿不到就跳过写入且不 prune
+//     （宁缺不灌），只记 debug 日志 episode credits skipped；
+//   - 整剧 / 电影（EpisodeNum == 0）：沿用 GetDetails，tv 优先 aggregate_credits；
+//   - 两条路都只清 persons.source='tmdb' 的旧关系（见 PruneMediaPeople），
+//     NFO 灌进来的 local 关系一律保留。
+func (s *PersonSyncService) SyncCredits(ctx context.Context, target PersonCreditsTarget) (PersonSyncResult, error) {
 	var res PersonSyncResult
 	if s == nil || s.repo == nil || s.tmdb == nil {
 		return res, nil
 	}
-	mediaID = strings.TrimSpace(mediaID)
-	if mediaID == "" || tmdbID <= 0 {
+	mediaID := strings.TrimSpace(target.MediaID)
+	mediaType := strings.ToLower(strings.TrimSpace(target.MediaType))
+	if mediaID == "" || target.TMDbID <= 0 {
 		return res, nil
 	}
 	// 没配 key 是正常部署状态：静默跳过，不向上层抛错。
 	if !s.tmdb.hasTMDbKey(ctx) {
 		return res, nil
 	}
-	if err := s.limiter.wait(ctx); err != nil {
-		return res, fmt.Errorf("wait tmdb rate limiter: %w", err)
-	}
-	details, err := s.tmdb.GetDetails(ctx, tmdbID, mediaType)
+
+	credits, err := s.fetchCredits(ctx, target, mediaType)
 	if err != nil {
-		return res, fmt.Errorf("fetch tmdb details %d: %w", tmdbID, err)
+		return res, err
 	}
-
-	keep := make(map[string]struct{}, 32)
-	credits := details.Credits
-	if credits != nil {
-		for _, cast := range credits.Cast {
-			if cast.ID <= 0 || strings.TrimSpace(cast.Name) == "" {
-				continue
-			}
-			person := s.personFromCredit(int64(cast.ID), cast.Name, cast.ProfilePath, cast.KnownForDepartment, cast.Gender, cast.Popularity)
-			role := strings.TrimSpace(cast.Character)
-			if role == "" {
-				// tv 的 aggregate_credits 把角色名放在 roles[] 里。
-				for _, item := range cast.Roles {
-					if role = strings.TrimSpace(item.Character); role != "" {
-						break
-					}
-				}
-			}
-			if err := s.upsertRelation(ctx, mediaID, person, model.MediaPersonKindCast, role, "", "", cast.Order, keep); err != nil {
-				return res, err
-			}
-			res.Persons++
-			res.Cast++
-		}
-
-		for _, crew := range credits.Crew {
-			if crew.ID <= 0 || strings.TrimSpace(crew.Name) == "" {
-				continue
-			}
-			jobs := mainCrewJobs(crew)
-			if len(jobs) == 0 {
-				continue
-			}
-			person := s.personFromCredit(int64(crew.ID), crew.Name, crew.ProfilePath, crew.KnownForDepartment, crew.Gender, crew.Popularity)
-			for _, job := range jobs {
-				if err := s.upsertRelation(ctx, mediaID, person, model.MediaPersonKindCrew, "", job, strings.TrimSpace(crew.Department), 0, keep); err != nil {
-					return res, err
-				}
-				res.Crew++
-			}
-			res.Persons++
-		}
+	if credits == nil {
+		// 没有可落库的演职员：空手返回，绝不 prune——keep 为空会把已经写好的
+		// 关系清空，而「这次没数据」不等于「数据被删光」。
+		return res, nil
 	}
-
-	// 重抓后演职员可能变短（换角、TMDb 修数据），清掉不在 keep 里的旧关系。
-	if err := s.repo.PruneMediaPeople(ctx, mediaID, keep); err != nil {
+	res, err = s.persistCredits(ctx, mediaID, credits)
+	if err != nil {
 		return res, err
 	}
 	s.log.Debug("同步演职员完成",
 		zap.String("media_id", mediaID),
-		zap.Int("tmdb_id", tmdbID),
+		zap.Int("tmdb_id", target.TMDbID),
+		zap.Int("season_num", target.SeasonNum),
+		zap.Int("episode_num", target.EpisodeNum),
 		zap.Int("cast", res.Cast),
 		zap.Int("crew", res.Crew),
 	)
+	return res, nil
+}
+
+// fetchCredits 按目标选择 TMDb 端点；nil 表示「没有可落库的演职员」。
+//
+// 单集路径只发一次 episode credits 请求，不再发整剧详情——整剧本来就不是
+// 单集的数据源，多发的请求只会白烧 TMDb 配额。两条路都过 s.limiter（4 QPS）。
+func (s *PersonSyncService) fetchCredits(ctx context.Context, target PersonCreditsTarget, mediaType string) (*TMDbCredits, error) {
+	if target.EpisodeNum > 0 {
+		return s.fetchEpisodeCredits(ctx, target)
+	}
+	if err := s.limiter.wait(ctx); err != nil {
+		return nil, fmt.Errorf("wait tmdb rate limiter: %w", err)
+	}
+	details, err := s.tmdb.GetDetails(ctx, target.TMDbID, mediaType)
+	if err != nil {
+		return nil, fmt.Errorf("fetch tmdb details %d: %w", target.TMDbID, err)
+	}
+	if details == nil || details.Credits == nil || details.Credits.Empty() {
+		return nil, nil
+	}
+	return details.Credits, nil
+}
+
+// fetchEpisodeCredits 拉单集演职员；拿不到返回 nil 并记 debug 日志。
+//
+// 缺季号（只有集号的老数据）或 TMDb 没有该集 credits 都走「跳过」：单集显示
+// 整剧演员表是错的数据，宁可空着。日志字段固定 media_id + reason
+// （no_season_number / no_episode_credits），线上按这个 key 查跳过原因。
+func (s *PersonSyncService) fetchEpisodeCredits(ctx context.Context, target PersonCreditsTarget) (*TMDbCredits, error) {
+	mediaID := strings.TrimSpace(target.MediaID)
+	if target.SeasonNum <= 0 {
+		s.log.Debug("episode credits skipped",
+			zap.String("media_id", mediaID),
+			zap.String("reason", "no_season_number"),
+			zap.Int("episode_num", target.EpisodeNum))
+		return nil, nil
+	}
+	if err := s.limiter.wait(ctx); err != nil {
+		return nil, fmt.Errorf("wait tmdb rate limiter: %w", err)
+	}
+	credits, err := s.tmdb.GetEpisodeCredits(ctx, target.TMDbID, target.SeasonNum, target.EpisodeNum)
+	if err != nil {
+		return nil, fmt.Errorf("fetch tmdb episode credits %d s%d e%d: %w", target.TMDbID, target.SeasonNum, target.EpisodeNum, err)
+	}
+	if credits == nil || credits.Empty() {
+		s.log.Debug("episode credits skipped",
+			zap.String("media_id", mediaID),
+			zap.String("reason", "no_episode_credits"),
+			zap.Int("tmdb_id", target.TMDbID),
+			zap.Int("season_num", target.SeasonNum),
+			zap.Int("episode_num", target.EpisodeNum))
+		return nil, nil
+	}
+	return credits, nil
+}
+
+// persistCredits 把一份演职员表写进 persons / media_people，并清理旧关系。
+//
+// keep 是本次写入的幂等键集合；PruneMediaPeople 只清 persons.source='tmdb'
+// 的行，NFO 灌进来的 local 关系不动——两条数据源谁也别清谁。
+func (s *PersonSyncService) persistCredits(ctx context.Context, mediaID string, credits *TMDbCredits) (PersonSyncResult, error) {
+	var res PersonSyncResult
+	keep := make(map[string]struct{}, 32)
+	for _, cast := range credits.Cast {
+		if cast.ID <= 0 || strings.TrimSpace(cast.Name) == "" {
+			continue
+		}
+		person := s.personFromCredit(int64(cast.ID), cast.Name, cast.ProfilePath, cast.KnownForDepartment, cast.Gender, cast.Popularity)
+		role := strings.TrimSpace(cast.Character)
+		if role == "" {
+			// tv 的 aggregate_credits 把角色名放在 roles[] 里。
+			for _, item := range cast.Roles {
+				if role = strings.TrimSpace(item.Character); role != "" {
+					break
+				}
+			}
+		}
+		if err := s.upsertRelation(ctx, mediaID, person, model.MediaPersonKindCast, role, "", "", cast.Order, keep); err != nil {
+			return res, err
+		}
+		res.Persons++
+		res.Cast++
+	}
+
+	for _, crew := range credits.Crew {
+		if crew.ID <= 0 || strings.TrimSpace(crew.Name) == "" {
+			continue
+		}
+		jobs := mainCrewJobs(crew)
+		if len(jobs) == 0 {
+			continue
+		}
+		person := s.personFromCredit(int64(crew.ID), crew.Name, crew.ProfilePath, crew.KnownForDepartment, crew.Gender, crew.Popularity)
+		for _, job := range jobs {
+			if err := s.upsertRelation(ctx, mediaID, person, model.MediaPersonKindCrew, "", job, strings.TrimSpace(crew.Department), 0, keep); err != nil {
+				return res, err
+			}
+			res.Crew++
+		}
+		res.Persons++
+	}
+
+	// 重抓后演职员可能变短（换角、TMDb 修数据），清掉不在 keep 里的旧 TMDb 关系。
+	if err := s.repo.PruneMediaPeople(ctx, mediaID, keep); err != nil {
+		return res, err
+	}
 	return res, nil
 }
 
