@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"gorm.io/gorm"
 
 	"github.com/truewhile/MeBox/internal/config"
@@ -21,6 +23,12 @@ import (
 // limiter 间隔置 0：单测不该为限流等 250ms × N。
 func newPersonSyncTestService(t *testing.T, handler http.Handler) (*PersonSyncService, *gorm.DB) {
 	t.Helper()
+	return newPersonSyncTestServiceWithLogger(t, handler, zap.NewNop())
+}
+
+// newPersonSyncTestServiceWithLogger 同上，但允许注入 logger 断言 debug 日志。
+func newPersonSyncTestServiceWithLogger(t *testing.T, handler http.Handler, logger *zap.Logger) (*PersonSyncService, *gorm.DB) {
+	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	cfg := &config.Config{Secrets: config.SecretsConfig{
@@ -29,8 +37,8 @@ func newPersonSyncTestService(t *testing.T, handler http.Handler) (*PersonSyncSe
 		TMDbImageProxy: "https://image.example/t/p",
 	}}
 	db := newServiceTestDB(t)
-	svc := NewPersonSyncService(cfg, zap.NewNop(), repository.New(db)).
-		SetTMDbProvider(NewTMDbProvider(cfg, zap.NewNop(), nil))
+	svc := NewPersonSyncService(cfg, logger, repository.New(db)).
+		SetTMDbProvider(NewTMDbProvider(cfg, logger, nil))
 	svc.limiter = newTMDbRateLimiter(0)
 	return svc, db
 }
@@ -511,5 +519,258 @@ func TestPersonSyncRoleKeepsCJK(t *testing.T) {
 	}
 	if got := loadRole(); got != "王永章（少年）" {
 		t.Fatalf("中文新值没有刷新: %q", got)
+	}
+}
+
+// seedLocalCastRelation 造一条 NFO 来源的 cast 关系（source='local'、无 tmdb id）。
+func seedLocalCastRelation(t *testing.T, svc *PersonSyncService, mediaID, name, role string) *model.Person {
+	t.Helper()
+	local, err := svc.repo.CreateLocalPerson(context.Background(), name)
+	if err != nil {
+		t.Fatalf("create local person: %v", err)
+	}
+	rel := &model.MediaPerson{
+		MediaID:  mediaID,
+		PersonID: local.ID,
+		Kind:     model.MediaPersonKindCast,
+		Role:     role,
+		Order:    99,
+	}
+	if err := svc.repo.UpsertMediaPerson(context.Background(), rel); err != nil {
+		t.Fatalf("seed local relation: %v", err)
+	}
+	return local
+}
+
+// TestPruneMediaPeopleKeepsLocalRows 锁住「两条数据源互不覆盖」：TMDb 重抓
+// 换人时只清 source='tmdb' 的旧关系，NFO 灌进来的 local 关系必须留着。
+//
+// 审计实测的丢数据路径：TMDb 换译名 → 新建人员行 → 旧的 local 关系被
+// PruneMediaPeople 当垃圾删掉，14 部 NFO 片丢了 28 条演员关系。
+func TestPruneMediaPeopleKeepsLocalRows(t *testing.T) {
+	var tmdbID atomic.Int64
+	tmdbID.Store(101)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"credits": map[string]any{
+				"cast": []map[string]any{
+					{"id": tmdbID.Load(), "name": "TMDb 演员", "character": "TMDb 角色", "order": 0},
+				},
+				"crew": []map[string]any{},
+			},
+		})
+	})
+	svc, db := newPersonSyncTestService(t, mux)
+	ctx := context.Background()
+
+	if _, err := svc.SyncMediaCredits(ctx, "m-1", 11, "movie"); err != nil {
+		t.Fatalf("sync #1: %v", err)
+	}
+	local := seedLocalCastRelation(t, svc, "m-1", "NFO 演员", "本地角色")
+
+	// TMDb 第二次给了另一个译名（不同 tmdb id）：旧 tmdb 关系应被清理。
+	tmdbID.Store(102)
+	if _, err := svc.SyncMediaCredits(ctx, "m-1", 11, "movie"); err != nil {
+		t.Fatalf("sync #2: %v", err)
+	}
+
+	var staleTmdb int64
+	if err := db.Model(&model.MediaPerson{}).
+		Where("media_id = ? AND tmdb_person_id = ?", "m-1", 101).
+		Count(&staleTmdb).Error; err != nil {
+		t.Fatal(err)
+	}
+	if staleTmdb != 0 {
+		t.Fatalf("stale tmdb relation = %d, want 0 (旧 TMDb 来源关系必须清掉)", staleTmdb)
+	}
+
+	var localRows int64
+	if err := db.Model(&model.MediaPerson{}).
+		Where("media_id = ? AND person_id = ?", "m-1", local.ID).
+		Count(&localRows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if localRows != 1 {
+		t.Fatalf("local relation rows = %d, want 1 (NFO 来源的关系不能被 TMDb prune 删掉)", localRows)
+	}
+
+	var kept model.MediaPerson
+	if err := db.Where("media_id = ? AND tmdb_person_id = ?", "m-1", 102).First(&kept).Error; err != nil {
+		t.Fatalf("新 TMDb 关系没写进去: %v", err)
+	}
+}
+
+// TestEpisodeCreditsSkipsWhenEpisodeHasNone 锁住「单集宁缺不灌」：该集在 TMDb
+// 没有 credits 时不能回落到整剧 aggregate_credits，也不能动已写好的关系，
+// 只记一条 debug 日志 reason=no_episode_credits。
+func TestEpisodeCreditsSkipsWhenEpisodeHasNone(t *testing.T) {
+	var seriesHits atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tv/22/season/1/episode/7/credits", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"cast": []map[string]any{},
+			"crew": []map[string]any{},
+		})
+	})
+	mux.HandleFunc("/tv/22", func(w http.ResponseWriter, r *http.Request) {
+		seriesHits.Add(1)
+		writeJSON(w, map[string]any{
+			"aggregate_credits": map[string]any{
+				"cast": []map[string]any{{"id": 301, "name": "整剧演员", "order": 1}},
+				"crew": []map[string]any{},
+			},
+		})
+	})
+	core, logs := observer.New(zapcore.DebugLevel)
+	svc, db := newPersonSyncTestServiceWithLogger(t, mux, zap.New(core))
+
+	res, err := svc.SyncCredits(context.Background(), PersonCreditsTarget{
+		MediaID:    "ep-7",
+		TMDbID:     22,
+		MediaType:  "tv",
+		SeasonNum:  1,
+		EpisodeNum: 7,
+	})
+	if err != nil {
+		t.Fatalf("sync episode credits: %v", err)
+	}
+	if res.Cast != 0 || res.Crew != 0 || res.Persons != 0 {
+		t.Fatalf("result = %#v, want zero (垫不上集级 credits 就不能写)", res)
+	}
+	if got := countRows(t, db, &model.MediaPerson{}); got != 0 {
+		t.Fatalf("media_people = %d, want 0 (单集不能灌整剧演职员)", got)
+	}
+	if got := countRows(t, db, &model.Person{}); got != 0 {
+		t.Fatalf("persons = %d, want 0", got)
+	}
+	if got := seriesHits.Load(); got != 0 {
+		t.Fatalf("series endpoint hits = %d, want 0 (单集不许回落到整剧详情)", got)
+	}
+
+	entries := logs.FilterMessage("episode credits skipped").All()
+	if len(entries) != 1 {
+		t.Fatalf("skip log entries = %d, want 1: %#v", len(entries), logs.All())
+	}
+	ctxMap := entries[0].ContextMap()
+	if ctxMap["media_id"] != "ep-7" || ctxMap["reason"] != "no_episode_credits" {
+		t.Fatalf("skip log fields = %#v, want media_id=ep-7 reason=no_episode_credits", ctxMap)
+	}
+}
+
+// TestEpisodeCreditsUsesEpisodeCast 锁住单集的正向路径：用该集的 credits
+// （含 guest_stars），不碰整剧 aggregate_credits。
+func TestEpisodeCreditsUsesEpisodeCast(t *testing.T) {
+	var seriesHits atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tv/22/season/2/episode/3/credits", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"cast": []map[string]any{
+				{"id": 701, "name": "集内演员", "character": "集内角色", "order": 0},
+			},
+			"crew": []map[string]any{
+				{"id": 801, "name": "集内导演", "job": "Director", "department": "Directing"},
+			},
+			"guest_stars": []map[string]any{
+				{"id": 702, "name": "客串演员", "character": "客串角色"},
+			},
+		})
+	})
+	mux.HandleFunc("/tv/22", func(w http.ResponseWriter, r *http.Request) {
+		seriesHits.Add(1)
+		writeJSON(w, map[string]any{
+			"aggregate_credits": map[string]any{
+				"cast": []map[string]any{{"id": 301, "name": "整剧演员", "order": 1}},
+				"crew": []map[string]any{},
+			},
+		})
+	})
+	svc, db := newPersonSyncTestService(t, mux)
+
+	res, err := svc.SyncCredits(context.Background(), PersonCreditsTarget{
+		MediaID:    "ep-3",
+		TMDbID:     22,
+		MediaType:  "tv",
+		SeasonNum:  2,
+		EpisodeNum: 3,
+	})
+	if err != nil {
+		t.Fatalf("sync episode credits: %v", err)
+	}
+	if res.Cast != 2 || res.Crew != 1 {
+		t.Fatalf("result cast=%d crew=%d, want 2/1 (cast + guest_stars)", res.Cast, res.Crew)
+	}
+	if got := seriesHits.Load(); got != 0 {
+		t.Fatalf("series endpoint hits = %d, want 0", got)
+	}
+	if got := countRows(t, db, &model.MediaPerson{}); got != 3 {
+		t.Fatalf("media_people = %d, want 3", got)
+	}
+
+	var mainCast model.MediaPerson
+	if err := db.Where("media_id = ? AND tmdb_person_id = ? AND kind = ?", "ep-3", 701, model.MediaPersonKindCast).
+		First(&mainCast).Error; err != nil {
+		t.Fatalf("集内演员关系缺失: %v", err)
+	}
+	if mainCast.Role != "集内角色" {
+		t.Fatalf("集内演员 role = %q", mainCast.Role)
+	}
+	var guest model.MediaPerson
+	if err := db.Where("media_id = ? AND tmdb_person_id = ? AND kind = ?", "ep-3", 702, model.MediaPersonKindCast).
+		First(&guest).Error; err != nil {
+		t.Fatalf("guest_stars 没并进 cast: %v", err)
+	}
+	if guest.Role != "客串角色" || guest.Order < tmdbGuestStarOrderBase {
+		t.Fatalf("guest relation = %#v, want 排在正式演员之后", guest)
+	}
+	var seriesCast int64
+	if err := db.Model(&model.MediaPerson{}).
+		Where("media_id = ? AND tmdb_person_id = ?", "ep-3", 301).
+		Count(&seriesCast).Error; err != nil {
+		t.Fatal(err)
+	}
+	if seriesCast != 0 {
+		t.Fatalf("整剧演员写进了单集: %d 行", seriesCast)
+	}
+}
+
+// TestEpisodeCreditsWholeSeriesMediaUsesAggregate 反向锁住整剧级媒体：
+// episode_num=0 时仍然走 aggregate_credits，不能被单集逻辑误伤。
+func TestEpisodeCreditsWholeSeriesMediaUsesAggregate(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tv/22", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"aggregate_credits": map[string]any{
+				"cast": []map[string]any{{"id": 301, "name": "整剧演员", "order": 1,
+					"roles": []map[string]any{{"character": "整剧角色"}}}},
+				"crew": []map[string]any{},
+			},
+		})
+	})
+	mux.HandleFunc("/tv/22/season/1/episode/1/credits", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("整剧级媒体不该请求单集 credits: %s", r.URL.Path)
+		writeJSON(w, map[string]any{"cast": []map[string]any{}, "crew": []map[string]any{}})
+	})
+	svc, db := newPersonSyncTestService(t, mux)
+
+	res, err := svc.SyncCredits(context.Background(), PersonCreditsTarget{
+		MediaID:    "series-22",
+		TMDbID:     22,
+		MediaType:  "tv",
+		SeasonNum:  1,
+		EpisodeNum: 0,
+	})
+	if err != nil {
+		t.Fatalf("sync series credits: %v", err)
+	}
+	if res.Cast != 1 {
+		t.Fatalf("result cast=%d, want 1", res.Cast)
+	}
+	var cast model.MediaPerson
+	if err := db.Where("media_id = ? AND kind = ?", "series-22", model.MediaPersonKindCast).First(&cast).Error; err != nil {
+		t.Fatalf("整剧 cast 没写进去: %v", err)
+	}
+	if cast.TMDBPersonID != 301 || cast.Role != "整剧角色" {
+		t.Fatalf("unexpected series cast: %#v", cast)
 	}
 }

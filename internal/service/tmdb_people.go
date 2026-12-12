@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -55,11 +56,84 @@ type TMDbCreditCrew struct {
 type TMDbCredits struct {
 	Cast []TMDbCreditCast `json:"cast"`
 	Crew []TMDbCreditCrew `json:"crew"`
+
+	// GuestStars 只出现在单集 credits 响应里
+	// （/tv/{id}/season/{s}/episode/{e}/credits）。单集的主要出场演员常常只
+	// 登记在这一栏，不并进 Cast 会让剧集详情页大面积缺人。
+	GuestStars []TMDbCreditCast `json:"guest_stars"`
 }
 
 // Empty 报告这份演职员表是否没有任何可落库的条目。
 // media/tv 详情里 credits 与 aggregate_credits 可能同时出现，也可能都为空。
-func (c TMDbCredits) Empty() bool { return len(c.Cast) == 0 && len(c.Crew) == 0 }
+func (c TMDbCredits) Empty() bool {
+	return len(c.Cast) == 0 && len(c.Crew) == 0 && len(c.GuestStars) == 0
+}
+
+// tmdbGuestStarOrderBase 是 guest_stars 并入 cast 后的起始排序号。
+//
+// 正式演员的 order 是 TMDb 的 billing 顺序（0 起），客串排在后面才不会把
+// 主演挤出片头；1000 只要求「比任何真实 order 大」，不参与任何业务计算。
+const tmdbGuestStarOrderBase = 1000
+
+// GetEpisodeCredits 拉取单集演职员（/tv/{id}/season/{s}/episode/{e}/credits）。
+//
+// 返回的 Cast 里已经并进了 guest_stars（见 mergeGuestStars）。TMDb 没有该集
+// （404）时返回 (nil, nil)，与其他「查不到」的统一口径一致；网络错误才返回
+// error。调用方负责限流，这里不自己 wait。
+func (t *TMDbProvider) GetEpisodeCredits(ctx context.Context, tvID, seasonNum, episodeNum int) (*TMDbCredits, error) {
+	if t == nil || t.cfg == nil || tvID <= 0 || seasonNum <= 0 || episodeNum <= 0 {
+		return nil, nil
+	}
+	apiKey := strings.TrimSpace(t.resolveAPIKey(ctx))
+	if apiKey == "" {
+		return nil, nil
+	}
+	q := url.Values{}
+	q.Set("api_key", apiKey)
+	q.Set("language", "zh-CN")
+	endpoint := t.resolveBaseURL(ctx) +
+		"/tv/" + strconv.Itoa(tvID) +
+		"/season/" + strconv.Itoa(seasonNum) +
+		"/episode/" + strconv.Itoa(episodeNum) +
+		"/credits?" + q.Encode()
+	var out TMDbCredits
+	if err := t.getJSON(ctx, endpoint, &out); err != nil {
+		if errors.Is(err, errTMDbNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out.mergeGuestStars()
+	return &out, nil
+}
+
+// mergeGuestStars 把 guest_stars 并进 Cast，按人员 id 去重。
+//
+// 同一人既在 cast 又在 guest_stars 时保留 cast 那条——它的 order 才是真实
+// 排序，客串条的 order 是本地补的 1000+。合并后清空 GuestStars，避免同一份
+// 结构体被二次调用时重复追加。
+func (c *TMDbCredits) mergeGuestStars() {
+	if c == nil || len(c.GuestStars) == 0 {
+		return
+	}
+	seen := make(map[int]struct{}, len(c.Cast))
+	for _, cast := range c.Cast {
+		seen[cast.ID] = struct{}{}
+	}
+	order := tmdbGuestStarOrderBase
+	for _, guest := range c.GuestStars {
+		if guest.ID <= 0 || strings.TrimSpace(guest.Name) == "" {
+			continue
+		}
+		if _, ok := seen[guest.ID]; ok {
+			continue
+		}
+		guest.Order = order
+		order++
+		c.Cast = append(c.Cast, guest)
+	}
+	c.GuestStars = nil
+}
 
 // GetPeople fetches cast/crew for a movie or series from TMDb. Nothing is
 // persisted; callers should keep the returned entries in a short-lived cache.

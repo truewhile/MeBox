@@ -288,19 +288,42 @@ func (r *PersonRepository) CountMediaPeople(ctx context.Context, mediaID string)
 	return count, nil
 }
 
-// PruneMediaPeople 删除该媒体下不在 keep 集合里的关系行。
+// PruneMediaPeople 删除该媒体下「来源是 TMDb、且幂等键不在 keep 里」的关系行。
 //
 // 重抓时演职员表可能变短（换角、TMDb 修数据），只 upsert 不清理会留下幽灵
-// 关系。关系行没有软删除语义，直接物理删除；keep 为 nil 时清空该媒体全部关系，
-// 对应「重新抓取后演职员为空」的情况。
+// 关系。关系行没有软删除语义，直接物理删除；keep 为 nil 时清空该媒体全部
+// TMDb 来源的关系，对应「重新抓取后演职员为空」的情况。
+//
+// 只清 persons.source='tmdb' 是硬要求：NFO / Emby 灌进来的 local 关系是另一条
+// 数据源，两条谁也别清谁。TMDb 换个译名就会新建人员行，按整媒体的 keep 集合
+// 物理删除会把同名 local 行的关系当垃圾删掉（审计实测：14 部带 NFO 的片里
+// 222 条 NFO 演员关系消失 28 条，其中 4 条是 TMDb 根本没有的真缺失）。
+// 已被 NFO 认领、补了 tmdb_person_id 但 source 仍是 local 的行同样保留。
 func (r *PersonRepository) PruneMediaPeople(ctx context.Context, mediaID string, keep map[string]struct{}) error {
-	rows, err := r.ListMediaPeople(ctx, mediaID)
+	mediaID = strings.TrimSpace(mediaID)
+	if mediaID == "" {
+		return nil
+	}
+	type tmdbRelation struct {
+		ID       string
+		PersonID string `gorm:"column:person_id"`
+		Kind     string
+		Job      string
+	}
+	rows := make([]tmdbRelation, 0, 32)
+	err := r.db.WithContext(ctx).
+		Table("media_people AS mp").
+		Select("mp.id AS id, mp.person_id AS person_id, mp.kind AS kind, mp.job AS job").
+		Joins("JOIN persons AS p ON p.id = mp.person_id").
+		Where("mp.media_id = ? AND p.source = ?", mediaID, model.PersonSourceTMDB).
+		Find(&rows).Error
 	if err != nil {
-		return err
+		return fmt.Errorf("list tmdb media people: %w", err)
 	}
 	stale := make([]string, 0, 4)
 	for _, row := range rows {
-		if _, ok := keep[row.Key()]; ok {
+		key := (model.MediaPerson{PersonID: row.PersonID, Kind: row.Kind, Job: row.Job}).Key()
+		if _, ok := keep[key]; ok {
 			continue
 		}
 		stale = append(stale, row.ID)
@@ -317,10 +340,11 @@ func (r *PersonRepository) PruneMediaPeople(ctx context.Context, mediaID string,
 // DeleteLocalMediaPeopleExcept 删除该媒体下「人员来源仍是 local、且幂等键不在
 // keep 里」的关系行，返回删除行数。
 //
-// 和 PruneMediaPeople 分开是必须的：PruneMediaPeople 按整媒体的 keep 集合物理删除，
-// TMDb 采集（SyncMediaCredits）与 NFO 采集（SyncLocalPeople）是两条独立的数据源，
-// 谁跑谁就会把对方的行清空。这里只碰 person.source = 'local' 的行——TMDb 写入的、
-// 以及已被 TMDb 收养（source 改成 tmdb）的行一律不动。
+// 和 PruneMediaPeople 分开是必须的：PruneMediaPeople 负责清 TMDb 来源的行，
+// 这里负责清本地来源的行，两个方向互不覆盖。TMDb 采集（SyncMediaCredits）与
+// NFO 采集（SyncLocalPeople）是两条独立的数据源，谁跑谁就会把对方的行清空。
+// 这里只碰 person.source = 'local' 的行——TMDb 写入的、以及已被 TMDb 收养
+// （source 改成 tmdb）的行一律不动。
 func (r *PersonRepository) DeleteLocalMediaPeopleExcept(ctx context.Context, mediaID string, keep map[string]struct{}) (int64, error) {
 	mediaID = strings.TrimSpace(mediaID)
 	if mediaID == "" {

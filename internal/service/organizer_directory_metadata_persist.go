@@ -34,8 +34,13 @@ func (o *OrganizerService) persistOrganizedSourceMetadata(ctx context.Context, p
 	}
 	// 整理入库的新行同样没人：tm_db_id 已经有了，直接补一次演职员。
 	if media.TMDbID > 0 && o.scraper != nil {
-		o.scraper.scheduleMediaCreditsSyncIfMissing(ctx, media.ID, media.TMDbID,
-			personCreditsMediaType(media.SeasonNum, media.EpisodeNum, ""))
+		o.scraper.scheduleMediaCreditsSyncIfMissing(ctx, PersonCreditsTarget{
+			MediaID:    media.ID,
+			TMDbID:     media.TMDbID,
+			MediaType:  personCreditsMediaType(media.SeasonNum, media.EpisodeNum, ""),
+			SeasonNum:  media.SeasonNum,
+			EpisodeNum: media.EpisodeNum,
+		})
 	}
 }
 

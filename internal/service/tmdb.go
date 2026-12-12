@@ -18,6 +18,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -128,6 +129,10 @@ func (t *TMDbProvider) resolveBaseURL(ctx context.Context) string {
 	return base
 }
 
+// errTMDbNotFound 标记 TMDb 返回 404。调用方据此区分「条目不存在」（正常，
+// 例如单集 credits 还没录入）和「请求失败」，前者不该记 warn。
+var errTMDbNotFound = errors.New("tmdb: not found")
+
 func (t *TMDbProvider) getJSON(ctx context.Context, url string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -138,6 +143,9 @@ func (t *TMDbProvider) getJSON(ctx context.Context, url string, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("tmdb %s: 404: %w", url, errTMDbNotFound)
+	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("tmdb %s: %d", url, resp.StatusCode)
 	}

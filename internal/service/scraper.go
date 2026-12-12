@@ -235,8 +235,13 @@ func (s *ScraperService) applyProviderMatchWithOptions(ctx context.Context, m *m
 	// 演职员采集放后台：一条片常有几十人，逐人补简介会把这个请求拖到十几秒。
 	// 失败只记 warn，不影响已经写好的刮削结果（tm_db_id 已随上面的 Updates 落库）。
 	if match.TMDbID > 0 {
-		s.scheduleMediaCreditsSync(ctx, m.ID, match.TMDbID,
-			personCreditsMediaType(m.SeasonNum, m.EpisodeNum, s.determineMediaTypeForMedia(lib, m, match)))
+		s.scheduleMediaCreditsSync(ctx, PersonCreditsTarget{
+			MediaID:    m.ID,
+			TMDbID:     match.TMDbID,
+			MediaType:  personCreditsMediaType(m.SeasonNum, m.EpisodeNum, s.determineMediaTypeForMedia(lib, m, match)),
+			SeasonNum:  m.SeasonNum,
+			EpisodeNum: m.EpisodeNum,
+		})
 	}
 	if !(options.DeferEpisodeDetails && m != nil && m.EpisodeNum > 0) {
 		s.writeMediaNFOAfterScrape(ctx, m, lib)
