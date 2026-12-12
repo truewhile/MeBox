@@ -116,13 +116,13 @@ func changePasswordHandler(svc *service.Container) gin.HandlerFunc {
 			return
 		}
 		uid, _ := c.Get(middleware.CtxUserID)
-		if err := svc.Auth.ChangePassword(c.Request.Context(), uid.(string), req.OldPassword, req.NewPassword); err != nil {
+		if err := svc.Auth.ChangePassword(c.Request.Context(), uid.(string), c.GetString(middleware.CtxAuthSessionID), req.OldPassword, req.NewPassword); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-			c.Status(http.StatusNoContent)
-		}
+		c.Status(http.StatusNoContent)
 	}
+}
 
 func temporaryPasswordHandler(svc *service.Container) gin.HandlerFunc {
 	return func(c *gin.Context) {

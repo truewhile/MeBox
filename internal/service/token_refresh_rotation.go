@@ -34,6 +34,7 @@ const refreshTokenReuseGrace = 60 * time.Second
 // 条目只存在于内存、随进程结束消失，并在宽限期结束后回收，不落库。
 type rotatedRefreshToken struct {
 	userID    string
+	sessionID string
 	pair      *TokenPair
 	expiresAt time.Time
 }
@@ -102,7 +103,8 @@ func (s *TokenService) waitForRefreshFlight(flight *refreshFlight) (*TokenPair, 
 }
 
 // rememberRotation 记录一次轮换的结果，并回收已过期的条目。
-func (s *TokenService) rememberRotation(tokenHash, userID string, pair *TokenPair) {
+// sessionID 是这次轮换所属的认证会话，撤会话时按它丢弃复用条目。
+func (s *TokenService) rememberRotation(tokenHash, userID, sessionID string, pair *TokenPair) {
 	if s == nil || pair == nil || strings.TrimSpace(tokenHash) == "" {
 		return
 	}
@@ -119,13 +121,15 @@ func (s *TokenService) rememberRotation(tokenHash, userID string, pair *TokenPai
 	}
 	s.rotations[tokenHash] = rotatedRefreshToken{
 		userID:    userID,
+		sessionID: sessionID,
 		pair:      pair,
 		expiresAt: now.Add(refreshTokenReuseGrace),
 	}
 }
 
 // reusedRotation 在宽限期内返回同一次轮换的令牌对。
-func (s *TokenService) reusedRotation(tokenHash, userID string) (*TokenPair, bool) {
+// sessionID 非空时要求条目属于同一会话：会话被撤销后不能靠复用表复活。
+func (s *TokenService) reusedRotation(tokenHash, userID, sessionID string) (*TokenPair, bool) {
 	if s == nil {
 		return nil, false
 	}
@@ -143,7 +147,25 @@ func (s *TokenService) reusedRotation(tokenHash, userID string) (*TokenPair, boo
 	if userID != "" && entry.userID != "" && entry.userID != userID {
 		return nil, false
 	}
+	if sessionID != "" && entry.sessionID != "" && entry.sessionID != sessionID {
+		return nil, false
+	}
 	return entry.pair, true
+}
+
+// forgetRotationsForSession 丢弃某个认证会话的复用条目。
+// 按会话登出后，否则宽限期内旧令牌仍能从内存复用表换回一对有效令牌。
+func (s *TokenService) forgetRotationsForSession(sessionID string) {
+	if s == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	s.rotateMu.Lock()
+	defer s.rotateMu.Unlock()
+	for hash, entry := range s.rotations {
+		if entry.sessionID == sessionID {
+			delete(s.rotations, hash)
+		}
+	}
 }
 
 // forgetRotationsForUser 丢弃某个用户的复用条目。

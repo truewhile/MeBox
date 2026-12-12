@@ -4,6 +4,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -131,6 +132,71 @@ func (s *AuthSessionService) RevokeByUser(ctx context.Context, userID string) er
 	}
 	for i := range sessions {
 		if err := s.Revoke(ctx, sessions[i].ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RevokeByUserExcept 撤销某用户除 keepSessionID 以外的全部会话（幂等）。
+//
+// 用于凭据变更（改密 / 管理员重置密码）：其他设备上的登录必须立即失效，
+// 正在执行改密的这次登录（keepSessionID）保留，用户不必被迫立刻重新登录。
+// keepSessionID 为空表示全部撤销。
+func (s *AuthSessionService) RevokeByUserExcept(ctx context.Context, userID, keepSessionID string) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil
+	}
+	keepSessionID = strings.TrimSpace(keepSessionID)
+	sessions, err := s.repo.AuthSession.ListActiveByUser(ctx, userID)
+	if err != nil {
+		return err
+	}
+	for i := range sessions {
+		if keepSessionID != "" && sessions[i].ID == keepSessionID {
+			continue
+		}
+		if err := s.Revoke(ctx, sessions[i].ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnforceDeviceLimit 撤销同一用户、同一设备标识下最早创建的会话，只保留最新
+// 的 limit 个（含刚创建的那个）。
+//
+// 网页 / Emby 兼容层登录没有独立设备标识，共用同一个设备标识，因此「最大同时
+// 登录终端」仍然按旧口径约束这类登录；移动端每台设备用自己的 device_id，
+// 互不影响（见 TokenService.storeRefreshToken 的注释）。
+func (s *AuthSessionService) EnforceDeviceLimit(ctx context.Context, userID, deviceID string, limit int) error {
+	userID = strings.TrimSpace(userID)
+	deviceID = strings.TrimSpace(deviceID)
+	if userID == "" || deviceID == "" || limit < 1 {
+		return nil
+	}
+	sessions, err := s.repo.AuthSession.ListByDevice(ctx, userID, deviceID)
+	if err != nil {
+		return err
+	}
+	active := make([]model.AuthSession, 0, len(sessions))
+	for i := range sessions {
+		if sessions[i].IsValid() {
+			active = append(active, sessions[i])
+		}
+	}
+	if len(active) <= limit {
+		return nil
+	}
+	sort.Slice(active, func(i, j int) bool {
+		if !active[i].CreatedAt.Equal(active[j].CreatedAt) {
+			return active[i].CreatedAt.After(active[j].CreatedAt)
+		}
+		return active[i].ID > active[j].ID
+	})
+	for i := limit; i < len(active); i++ {
+		if err := s.Revoke(ctx, active[i].ID); err != nil {
 			return err
 		}
 	}

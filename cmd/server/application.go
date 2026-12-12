@@ -124,6 +124,13 @@ func (a *application) start() error {
 		a.logger.Info("impossible skip segments removed", zap.Int("rows", cleaned))
 	}
 
+	// 一次性把历史刷新令牌绑定到补建的认证会话：老版本网页登录不建会话，
+	// 刷新令牌的 auth_session_id 一直为空，导致无法按会话批量登出 / 审计。
+	// 只补会话行、不删令牌，幂等（setting 标记）。
+	if bound, err := a.services.BackfillRefreshTokenAuthSessions(context.Background()); err != nil {
+		a.logger.Warn("refresh token auth session backfill failed", zap.Error(err))
+	} else if bound > 0 {
+		a.logger.Info("refresh tokens bound to auth sessions", zap.Int("token_count", bound))
 	// 一次性回填关系行的 TMDb 人员 ID：关系行是在人员还没有 tmdb id 时写入的，
 	// 收养之后没人回写，media_people.tmdb_person_id 会永远停在 0。
 	if updated, err := a.services.BackfillMediaPersonTMDBIDs(context.Background()); err != nil {
