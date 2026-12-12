@@ -94,6 +94,14 @@ type Media struct {
 	// IsDuplicate flags this media as a duplicate of another media row.
 	IsDuplicate bool   `gorm:"default:false" json:"is_duplicate"`
 	DuplicateOf string `gorm:"size:128" json:"duplicate_of,omitempty"`
+
+	// PartGroup / PartIndex / IsPrimary 把同一部片的分段文件（cd2 / Part2 /
+	// disc3 …）归成一组：列表与计数只认 IsPrimary 的那一条，详情页再按
+	// PartGroup 列出全部分段。IsPrimary 的 default:true 是迁移安全的关键：
+	// 加列时存量行全部落成 1，即使不重扫也不会凭空从库里消失。
+	PartGroup string `gorm:"size:255;index" json:"part_group,omitempty"`
+	PartIndex int    `gorm:"default:1" json:"part_index,omitempty"`
+	IsPrimary bool   `gorm:"default:true;index" json:"is_primary"`
 }
 
 // Series 将属于同一节目的剧集分组。

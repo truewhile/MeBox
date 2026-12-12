@@ -69,6 +69,7 @@ func (s *MediaService) listLibrariesWithPreview(ctx context.Context, libraries [
 		IncludeNSFW:       visibility.IncludeNSFW,
 		AllowedLibraryIDs: visibility.AllowedLibraryIDs,
 		HiddenLibraryIDs:  visibility.HiddenLibraryIDs,
+		PrimaryOnly:       true,
 	}
 	pending := make([]model.Library, 0, len(libraries))
 	pendingSet := make(map[string]struct{}, len(libraries))

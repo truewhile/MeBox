@@ -47,6 +47,9 @@ func AutoMigrateWithConfig(db *gorm.DB, cfg *config.Config, log *zap.Logger) err
 	if err := ensureMediaPathIndex(db); err != nil {
 		return err
 	}
+	if err := ensureMediaPartColumns(db); err != nil {
+		return err
+	}
 	if err := ensureLibraryRootsCompatibility(db); err != nil {
 		return err
 	}
@@ -332,6 +335,23 @@ func ensurePostgresColumnCompatibility(db *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+// ensureMediaPartColumns 保证多段归组的三个新列在存量库上是安全状态。
+//
+// AutoMigrate 加列时用的是模型上的 DEFAULT（is_primary=true、part_index=1），
+// SQLite 和 PostgreSQL 都会把默认值回填给已有行，所以升级后哪怕一次扫描都没
+// 跑过，列表 / 计数也不会因为「is_primary 为 0」把条目藏起来。这里再兜一层
+// NULL / 0：旧库手工加过列、或从别的分支合并过来的 schema 可能没有默认值。
+func ensureMediaPartColumns(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable("media") {
+		return nil
+	}
+	// TRUE 在 SQLite（3.23+）与 PostgreSQL 上都等价于真值，不需要方言分支。
+	if err := db.Exec(`UPDATE media SET is_primary = TRUE WHERE is_primary IS NULL`).Error; err != nil {
+		return err
+	}
+	return db.Exec(`UPDATE media SET part_index = 1 WHERE part_index IS NULL OR part_index < 1`).Error
 }
 
 // postgresColumnType 返回列在当前 schema 下的规范化类型描述，例如

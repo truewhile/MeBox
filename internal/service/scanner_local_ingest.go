@@ -217,6 +217,9 @@ func (s *ScannerService) buildLocalScanMedia(in localScanMediaInput) *model.Medi
 	if in.localMeta != nil {
 		applyLocalMetadata(media, in.localMeta)
 	}
+	// 多段归组字段：入库时先按文件名算组键与段号（IsPrimary 一律 true，
+	// 扫描收尾再按组内最小段号收敛），这样列表不会在扫描过程中抖动。
+	applyMediaPartIdentity(media, in.lib, in.root, in.path)
 	return media
 }
 

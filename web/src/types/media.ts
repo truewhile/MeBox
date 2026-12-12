@@ -1,5 +1,13 @@
 import type { MediaPerson } from './person'
 
+/** 同一部片的分段（cd2 / Part2 …）。id 用于走现有 /play/:id 播放。 */
+export interface MediaPart {
+  id: string
+  name: string
+  path: string
+  index: number
+}
+
 export interface Media {
   id: string
   availability_state?: 'available' | 'missing' | string
@@ -49,6 +57,11 @@ export interface Media {
   is_duplicate?: boolean
   duplicate_of?: string
   versions?: Media[]
+  /** 多段：同 PartGroup 的全部分段（cd2 / Part2 …），只有真多段时后端才返回。 */
+  parts?: MediaPart[]
+  part_group?: string
+  part_index?: number
+  is_primary?: boolean
   /** 演职人员（后端回填；老数据可能没有该字段）。 */
   people?: MediaPerson[]
   created_at: string

@@ -59,6 +59,10 @@ type MediaQueryFilter struct {
 	// 与「继续观看」互补而不是重复。
 	UnwatchedOnly   bool
 	UnwatchedUserID string
+	// PrimaryOnly 只保留 is_primary=1 的行（默认列表 / 计数 / 首页预览）。
+	// 分段文件（cd2、Part2 …）仍留在库里，详情页按 PartGroup 单独取，
+	// 这样一部片在列表里只出现一次，而播放链路完全不变。
+	PrimaryOnly bool
 }
 
 func applyMediaQueryFilter(q *gorm.DB, filter MediaQueryFilter) *gorm.DB {
@@ -98,6 +102,9 @@ func applyMediaQueryFilter(q *gorm.DB, filter MediaQueryFilter) *gorm.DB {
 				userID, true,
 			)
 		}
+	}
+	if filter.PrimaryOnly {
+		q = q.Where("media.is_primary = ?", true)
 	}
 	return q
 }
@@ -313,6 +320,9 @@ func (r *MediaRepository) ListVersionCandidates(ctx context.Context, libraryIDs 
 	} else {
 		q = q.Where("library_id IN ?", libraryIDs)
 	}
+	// 分段不是「另一个版本」：版本切换器只列主段，否则详情页会同时出现
+	// 「共 3 段」和 3 个版本，重复展示同一组文件。
+	q = q.Where("is_primary = ?", true)
 	found := true
 	switch {
 	case strings.TrimSpace(media.SeriesID) != "":
@@ -437,6 +447,10 @@ func mediaQueryFilterSQL(filter MediaQueryFilter) (string, []interface{}) {
 		parts = append(parts, "series_id = ?")
 		args = append(args, seriesID)
 	}
+	if filter.PrimaryOnly {
+		parts = append(parts, "is_primary = ?")
+		args = append(args, true)
+	}
 	return strings.Join(parts, " AND "), args
 }
 
@@ -446,6 +460,9 @@ type libraryCountRow struct {
 }
 
 // CountByLibraries returns a map of library_id -> total media count for the given library IDs.
+//
+// 计数永远只统计 is_primary=1：一部片的多段（cd2 / Part2 …）合并成一条，
+// 库条目数与列表里的卡片数才对得上（与 Emby 的条目数对齐）。
 func (r *MediaRepository) CountByLibraries(ctx context.Context, libraryIDs []string, filter MediaQueryFilter) (map[string]int64, error) {
 	out := make(map[string]int64, len(libraryIDs))
 	if len(libraryIDs) == 0 {
@@ -453,7 +470,8 @@ func (r *MediaRepository) CountByLibraries(ctx context.Context, libraryIDs []str
 	}
 	var rows []libraryCountRow
 	q := r.db.WithContext(ctx).Model(&model.Media{}).
-		Select("library_id, count(*) as total")
+		Select("library_id, count(*) as total").
+		Where("is_primary = ?", true)
 	if len(libraryIDs) == 1 {
 		q = q.Where("library_id = ?", libraryIDs[0])
 	} else {

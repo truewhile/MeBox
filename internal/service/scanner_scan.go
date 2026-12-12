@@ -228,6 +228,10 @@ func (s *ScannerService) finishLocalLibraryScan(ctx context.Context, lib *model.
 		"error_count": res.ErrorCount,
 		"errors":      res.Errors,
 	})
+	// 多段归组：整库重算 part_group / part_index / is_primary。这一步同时是
+	// 存量行的自然回填点（老库第一次扫描后就有正确的主段/分段关系），必须在
+	// invalidateMediaCache 之前完成，否则列表会先读到半成品。
+	s.reconcileMediaParts(ctx, lib)
 	// 路径是本地事实：把被远端季划分写偏的 season_num 回正（例：Season 1 /
 	// S01Exx 的文件里混进 season 3）。放在缓存失效之前，避免前端读到旧的季号。
 	s.reconcileEpisodeSeasons(ctx, lib)
@@ -283,6 +287,9 @@ func (s *ScannerService) IngestPath(ctx context.Context, libraryID, path string)
 	res := &ScanResult{LibraryID: lib.ID}
 	s.ingestFile(ctx, lib, root, path, fi.Size(), make(map[string]string), nil, nil, res)
 	if res.Added+res.Updated > 0 {
+		// 增量入库也要重算归组：新来的 cd2/Part2 需要立刻和同目录的主文件归到一组，
+		// 否则它会以「另一条独立媒体」的形式出现在列表里。只扫本目录，不碰全库。
+		s.reconcileMediaPartsForDirectory(ctx, lib, path)
 		s.invalidateMediaCache(ctx)
 	}
 	return res.Added+res.Updated > 0, nil

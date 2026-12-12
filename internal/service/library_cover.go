@@ -121,7 +121,7 @@ func LibraryCoverSources(ctx context.Context, repos *repository.Container, libra
 		return cached
 	}
 	rows, err := repos.Media.ListByLibrariesFilteredNoCount(ctx, []string{libraryID}, 0, libraryCoverCandidatePool,
-		repository.MediaQueryFilter{IncludeNSFW: true})
+		repository.MediaQueryFilter{IncludeNSFW: true, PrimaryOnly: true})
 	if err != nil || len(rows) == 0 {
 		return nil
 	}

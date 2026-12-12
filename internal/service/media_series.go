@@ -313,6 +313,7 @@ func (s *MediaService) ListMediaEpisodes(ctx context.Context, mediaID string, vi
 				AllowedLibraryIDs: visibility.AllowedLibraryIDs,
 				HiddenLibraryIDs:  visibility.HiddenLibraryIDs,
 				SeriesID:          seriesID,
+				PrimaryOnly:       true,
 			})
 			if queryErr == nil && len(rows) > 1 {
 				s.attachLibraryMetadata(ctx, rows)
@@ -417,6 +418,7 @@ func (s *MediaService) listAllMediaVisible(ctx context.Context, libraryID string
 		IncludeNSFW:       visibility.IncludeNSFW,
 		AllowedLibraryIDs: visibility.AllowedLibraryIDs,
 		HiddenLibraryIDs:  visibility.HiddenLibraryIDs,
+		PrimaryOnly:       true,
 	}
 	rows, err := s.repo.Media.ListAllByLibrariesFilteredNoCount(ctx, libraryIDs, filter)
 	if err != nil {
