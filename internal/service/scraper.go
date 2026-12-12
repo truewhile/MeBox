@@ -93,6 +93,8 @@ func (s *ScraperService) EnrichOneWithOptions(ctx context.Context, m *model.Medi
 		preferLocalizedSearchTitle(candidate, candidateMatch)
 		match = candidateMatch
 		if match != nil {
+			// 记下真正命中的搜索词：tm_db_id 写入守卫要用它判断标题是否可信。
+			options.MatchQuery = candidate
 			break
 		}
 	}
@@ -126,6 +128,14 @@ func (s *ScraperService) applyProviderMatch(ctx context.Context, m *model.Media,
 }
 
 func (s *ScraperService) applyProviderMatchWithOptions(ctx context.Context, m *model.Media, lib *model.Library, match *Match, options ScrapeOptions) error {
+	// 宁可不刮，也不写错：守卫不通过就整块跳过 —— 不写任何字段、不改
+	// scrape_status、不预取海报、不发 scrape 事件，只留一条 info 日志。
+	// 只拦 tm_db_id 而放行标题/海报会留下「旧 id + 新标题」的自相矛盾行，
+	// 比完全不拦更难排查。手动重匹配 / 强制刮削（ForceRematch）在守卫内部
+	// 直接放行，行为保持不变。
+	if !s.allowMatchApply(ctx, m, match, options) {
+		return nil
+	}
 	posterCandidate := match.PosterURL
 	backdropCandidate := match.BackdropURL
 	currentPoster := m.PosterURL
