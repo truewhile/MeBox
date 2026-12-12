@@ -493,7 +493,17 @@ export function StrmAccountDialog({
 
 // QR 尺寸：物理像素 = CSS 像素（避免 canvas 被 CSS 缩放导致裁切/模糊）
 const SETTING_DEFS: SettingDef[] = [
-  { key: 'strm.base_url', label: 'STRM 链接基础地址', type: 'text', hint: '生成的 strm 文件指向的播放地址；留空依次自动使用 app.server_url，最后回退到本机地址（http://127.0.0.1:端口）。Emby 在其他设备时请配置局域网/公网地址' },
+  {
+    key: 'strm.content_mode',
+    label: 'STRM 内容模式',
+    type: 'select',
+    hint: 'mebox_play=指向 MeBox 播放端点（默认，经 MeBox 转发）；openlist_direct=直接指向 OpenList 的 /d 直链（OpenList 场景推荐，Emby 直接连 OpenList 取流）',
+    options: [
+      { value: 'mebox_play', label: 'MeBox 播放端点（默认）' },
+      { value: 'openlist_direct', label: 'OpenList /d 直链' },
+    ],
+  },
+  { key: 'strm.base_url', label: 'STRM 链接基础地址', type: 'text', hint: '客户端（Emby/Jellyfin）访问 MeBox 的地址，如 http://<主机>:8080；留空自动使用 app.server_url，最后回退本机地址。不要填 OpenList 服务地址——那是内容源，不是 MeBox；openlist_direct 模式不使用本字段' },
   { key: 'strm.video_ext', label: '视频扩展名', type: 'text', hint: '逗号分隔，命中即生成 .strm' },
   { key: 'strm.meta_ext', label: '元数据扩展名', type: 'text', hint: '逗号分隔，进入下载/上传队列（nfo/图片/字幕）' },
   { key: 'strm.exclude_name', label: '排除文件名', type: 'text', hint: '逗号分隔，文件名包含任一关键词即跳过' },
@@ -613,6 +623,7 @@ export function StrmSyncPathDialog({
     exclude_name: existing?.exclude_name ?? '',
     min_video_size_mb: existing?.min_video_size_mb ?? 0,
     add_path: existing?.add_path ?? 1,
+    content_mode: existing?.content_mode ?? '',
     download_meta: existing?.download_meta ?? true,
     upload_meta: existing?.upload_meta ?? false,
     delete_dir: existing?.delete_dir ?? false,
@@ -724,8 +735,9 @@ export function StrmSyncPathDialog({
     try {
       if (!existing) {
         const settings = await strmAPI.getSettings()
-        if (!settings?.['strm.base_url']?.trim()) {
-          toast.error('未填写strm地址')
+        const contentMode = form.content_mode || settings?.['strm.content_mode'] || 'mebox_play'
+        if (contentMode === 'mebox_play' && !settings?.['strm.base_url']?.trim() && !form.strm_base_url?.trim()) {
+          toast.error('未填写 strm 地址（MeBox 播放端点模式需要客户端可访问的 MeBox 地址）')
           onClose()
           onOpenSettings?.()
           return
@@ -930,6 +942,13 @@ export function StrmSyncPathDialog({
                 </select>
               </Field>
             </div>
+            <Field label="内容模式（覆盖全局）" hint="留空继承全局；openlist_direct 直接指向 OpenList 的 /d 直链，仅对 OpenList 同步生效">
+              <select className={inputCls} value={form.content_mode ?? ''} onChange={(e) => set('content_mode', e.target.value)}>
+                <option value="">继承全局</option>
+                <option value="mebox_play">MeBox 播放端点</option>
+                <option value="openlist_direct">OpenList /d 直链</option>
+              </select>
+            </Field>
             <Field label="定时同步 Cron" hint="5 段表达式，如 0 */6 * * *">
               <input className={inputCls} value={form.cron ?? ''} placeholder="0 */6 * * *" onChange={(e) => set('cron', e.target.value)} />
             </Field>

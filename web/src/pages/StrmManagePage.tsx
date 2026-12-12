@@ -168,9 +168,10 @@ export function StrmManagePage() {
   const openAddPathDialog = async () => {
     try {
       const settings = await strmAPI.getSettings()
+      const contentMode = settings?.['strm.content_mode'] || 'mebox_play'
       const baseUrl = settings?.['strm.base_url']?.trim()
-      if (!baseUrl) {
-        toast.error('未填写strm地址')
+      if (contentMode === 'mebox_play' && !baseUrl) {
+        toast.error('未填写 strm 地址（MeBox 播放端点模式需要客户端可访问的 MeBox 地址）')
         setDialog('settings')
         return
       }

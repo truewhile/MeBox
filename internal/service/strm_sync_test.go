@@ -239,13 +239,20 @@ func TestStrmCronMatches(t *testing.T) {
 	}
 }
 
-// TestStrmDefaultBaseURL 无任何地址配置时自动使用本机监听地址。
+// TestStrmDefaultBaseURL 无任何地址配置时自动使用本服务自身的访问地址。
 func TestStrmDefaultBaseURL(t *testing.T) {
-	if got := strmDefaultBaseURL(nil); got != "http://127.0.0.1:8080" {
+	// nil 配置：回退本机地址（主机名或 127.0.0.1）+ 默认端口 8080
+	got := strmDefaultBaseURL(nil)
+	if !strings.HasPrefix(got, "http://") || !strings.HasSuffix(got, ":8080") {
 		t.Fatalf("default base url = %q", got)
 	}
-	if got := strmDefaultBaseURL(&config.Config{App: config.AppConfig{Port: 9000}}); got != "http://127.0.0.1:9000" {
+	// 指定监听端口
+	if got := strmDefaultBaseURL(&config.Config{App: config.AppConfig{Port: 9000}}); !strings.HasSuffix(got, ":9000") {
 		t.Fatalf("default base url with port = %q", got)
+	}
+	// 配置了 app.server_url 时优先使用它（去尾部斜杠）
+	if got := strmDefaultBaseURL(&config.Config{App: config.AppConfig{Port: 9000, ServerURL: "https://mebox.example.com/"}}); got != "https://mebox.example.com" {
+		t.Fatalf("default base url should prefer server url, got %q", got)
 	}
 	// strmEffectiveConfig 无配置不报错且默认兜底
 	svc := testStrmService(t)
