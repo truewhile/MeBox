@@ -27,7 +27,13 @@ func sqliteRestorePath(cfg *config.Config) (string, error) {
 }
 
 func sqliteRestoreDSN(path, mode string) string {
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	// Windows 盘符路径必须补一个前导斜杠，否则 url.URL 会生成
+	// file://C:/...（host=C:），SQLite 会把 C: 当主机名并可能直接报错。
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	u := url.URL{Scheme: "file", Path: p}
 	q := url.Values{"mode": {mode}, "_pragma": {"busy_timeout(5000)"}}
 	u.RawQuery = q.Encode()
 	return u.String()

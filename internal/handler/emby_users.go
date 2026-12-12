@@ -34,42 +34,50 @@ func embyAuthByNameHandler(svc *service.Container) gin.HandlerFunc {
 			embyError(c, http.StatusBadRequest, "missing username or password")
 			return
 		}
-			resp, err := svc.Auth.Login(c.Request.Context(), req.Username, password)
-			if err != nil {
-				// 支持电视端/客户端一次性 6 位临时密码登录 (OTP)
-				if tempResp, tempErr := svc.Auth.LoginWithTemporaryPassword(c.Request.Context(), req.Username, password); tempErr == nil {
-					resp = tempResp
-					err = nil
-				}
-			}
-			if err != nil {
-				embyError(c, http.StatusUnauthorized, err.Error())
-				return
-			}
-		// 记录登录设备会话并执行防共享检测（登录客户端数 / 设备指纹）。
 		clientInfo := embyClientInfoFromRequest(c)
+		user, err := svc.Auth.Authenticate(c.Request.Context(), req.Username, password)
+		if err != nil {
+			// 支持电视端/客户端一次性 6 位临时密码登录 (OTP)。
+			if tempUser, ok := svc.Auth.VerifyAndConsumeTemporaryPassword(c.Request.Context(), req.Username, password); ok {
+				user = tempUser
+				err = nil
+			}
+		}
+		if err != nil {
+			embyError(c, http.StatusUnauthorized, err.Error())
+			return
+		}
+		// 记录登录设备会话并执行防共享检测（登录客户端数 / 设备指纹）。
 		if svc.Sessions != nil {
-			svc.Sessions.RecordLogin(c.Request.Context(), resp.User.ID, resp.User.Username,
+			svc.Sessions.RecordLogin(c.Request.Context(), user.ID, user.Username,
 				clientInfo.DeviceID,
 				clientInfo.DeviceName,
 				clientInfo.Client,
 				c.ClientIP())
 		}
 		if svc.Device != nil {
-			svc.Device.RecordLogin(c.Request.Context(), resp.User.ID,
+			svc.Device.RecordLogin(c.Request.Context(), user.ID,
 				clientInfo.DeviceID,
 				clientInfo.DeviceName,
 				clientInfo.Client,
 				c.ClientIP())
 		}
-		userPayload, _ := svc.Emby.FindUser(c.Request.Context(), resp.User.ID)
-		// Emby/Jellyfin 客户端没有 refresh token 机制：它们把这里返回的
-		// AccessToken 长期保存并反复使用。若返回 60 分钟的普通 access
-		// token，客户端每小时就会掉登录、无法播放、媒体库无法刷新。因此
-		// 签发长期令牌（IssueEmbyToken）匹配 Emby 持久化令牌语义。
-		accessToken := resp.Tokens.AccessToken
-		if longLived, err := svc.Auth.IssueEmbyToken(resp.User); err == nil && longLived != "" {
-			accessToken = longLived
+		userPayload, _ := svc.Emby.FindUser(c.Request.Context(), user.ID)
+		// Emby/Jellyfin 客户端没有 refresh token 机制，签到的是长期 token。
+		// 这里给 token 绑定真实设备会话；会话被踢/改密后 Emby 令牌也会失效。
+		accessToken, err := svc.Auth.IssueEmbyTokenWithSession(c.Request.Context(), user, service.CreateAuthSessionInput{
+			DeviceID:      clientInfo.DeviceID,
+			DeviceName:    clientInfo.DeviceName,
+			ClientName:    clientInfo.Client,
+			ClientVersion: "",
+		})
+		if err != nil || accessToken == "" {
+			// 会话仓储暂不可用时保留旧行为，至少不阻断登录。
+			accessToken, err = svc.Auth.IssueEmbyToken(user)
+		}
+		if err != nil || accessToken == "" {
+			embyError(c, http.StatusServiceUnavailable, "cannot issue access token")
+			return
 		}
 		embyRememberCompatSession(c, accessToken)
 		c.JSON(http.StatusOK, gin.H{
@@ -77,9 +85,9 @@ func embyAuthByNameHandler(svc *service.Container) gin.HandlerFunc {
 			"ServerId":    "mebox-001",
 			"User":        userPayload,
 			"SessionInfo": gin.H{
-				"Id":         resp.User.ID,
-				"UserId":     resp.User.ID,
-				"UserName":   resp.User.Username,
+				"Id":         user.ID,
+				"UserId":     user.ID,
+				"UserName":   user.Username,
 				"Client":     clientInfo.Client,
 				"DeviceId":   clientInfo.DeviceID,
 				"DeviceName": clientInfo.DeviceName,

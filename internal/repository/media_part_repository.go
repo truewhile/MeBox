@@ -20,6 +20,10 @@ type MediaPartRow struct {
 	PartGroup    string
 	PartIndex    int
 	IsPrimary    bool
+	// Year / TMDbID 用来区分「同一部片的分段」和「同名续集」。
+	// 例如 Deathly Hallows Part 1/Part 2 文件名只差段号，但 TMDb id 不同。
+	Year   int `gorm:"column:year"`
+	TMDbID int `gorm:"column:tm_db_id"`
 }
 
 // MediaPartUpdate 是一条「归组字段应该改成这样」的指令。
@@ -30,7 +34,7 @@ type MediaPartUpdate struct {
 	IsPrimary bool
 }
 
-const mediaPartRowColumns = "id, path, relative_path, part_group, part_index, is_primary"
+const mediaPartRowColumns = "id, path, relative_path, part_group, part_index, is_primary, year, tm_db_id"
 
 // ListPartRows returns every live media row of a library in the shape needed by
 // the part-grouping pass.

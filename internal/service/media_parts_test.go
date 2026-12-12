@@ -106,6 +106,47 @@ func TestComputeMediaPartUpdatesKeepsOrphanSegmentVisible(t *testing.T) {
 	}
 }
 
+// TestComputeMediaPartUpdatesSplitsSameNameSequels 守住同名续集保护：
+// 文件名都叫 "... Part 1/Part 2"，但 TMDb id 不同，不能被合并成同一部片的分段。
+func TestComputeMediaPartUpdatesSplitsSameNameSequels(t *testing.T) {
+	lib := &model.Library{Base: model.Base{ID: "lib-1"}, Path: "/media/movies"}
+	rows := []repository.MediaPartRow{
+		{ID: "part-1", Path: filepath.FromSlash("/media/movies/Harry Potter and the Deathly Hallows Part 1.mkv"), RelativePath: filepath.FromSlash("Harry Potter and the Deathly Hallows Part 1.mkv"), Year: 2010, TMDbID: 767},
+		{ID: "part-2", Path: filepath.FromSlash("/media/movies/Harry Potter and the Deathly Hallows Part 2.mkv"), RelativePath: filepath.FromSlash("Harry Potter and the Deathly Hallows Part 2.mkv"), Year: 2011, TMDbID: 12444},
+	}
+	updates := ComputeMediaPartUpdates(lib, rows)
+	if len(updates) != 2 {
+		t.Fatalf("updates = %d, want 2", len(updates))
+	}
+	for _, update := range updates {
+		if update.PartGroup != "" {
+			t.Fatalf("%s part group = %q, want empty (distinct movies)", update.ID, update.PartGroup)
+		}
+		if !update.IsPrimary {
+			t.Fatalf("%s must stay primary", update.ID)
+		}
+	}
+}
+
+// TestComputeMediaPartUpdatesUsesYearWhenTMDbMissing 覆盖未刮削的两条续集：
+// 没有 TMDb id 时，年份不一致同样不能归组。
+func TestComputeMediaPartUpdatesUsesYearWhenTMDbMissing(t *testing.T) {
+	lib := &model.Library{Base: model.Base{ID: "lib-1"}, Path: "/media/movies"}
+	rows := []repository.MediaPartRow{
+		{ID: "vol-1", Path: filepath.FromSlash("/media/movies/Kill Bill Vol. 1.mkv"), RelativePath: filepath.FromSlash("Kill Bill Vol. 1.mkv"), Year: 2003},
+		{ID: "vol-2", Path: filepath.FromSlash("/media/movies/Kill Bill Vol. 2.mkv"), RelativePath: filepath.FromSlash("Kill Bill Vol. 2.mkv"), Year: 2004},
+	}
+	updates := ComputeMediaPartUpdates(lib, rows)
+	if len(updates) != 2 {
+		t.Fatalf("updates = %d, want 2", len(updates))
+	}
+	for _, update := range updates {
+		if update.PartGroup != "" || !update.IsPrimary {
+			t.Fatalf("%s = %#v, want separate primary row", update.ID, update)
+		}
+	}
+}
+
 // TestScanLibraryGroupsMediaParts 是入库链路的集成测试：主文件 + cd2 + cd3
 // 落库后必须有 1 个 primary + 2 个非 primary，且三行同组。
 func TestScanLibraryGroupsMediaParts(t *testing.T) {

@@ -440,18 +440,22 @@ func resetLoopbackDirectLinkCache() {
 	loopbackDirectLinkCache.reset()
 }
 
-// loopbackDirectLinkCacheKey 归一化播放目标后取哈希：只保留
-// scheme + host:port + path，**剔除全部 query**。
+// loopbackDirectLinkCacheKey 归一化播放目标后取哈希：保留
+// scheme + host:port + path + UA 指纹，**剔除全部 query**。
 //
 // 剔 query 的理由：sign / token / 时效参数每次换链都在变，放进 key 等于永不
 // 命中；而且签名不该被当成键长期留在内存里。归一化后同一部片的不同签名请求会
 // 落到同一条缓存，正好符合「同一条直链可复用」的语义。
-func loopbackDirectLinkCacheKey(raw string) string {
+//
+// UA 必须进 key：下游 CDN（尤其 115）的直链可能绑定签发时的 User-Agent，
+// 同一个目标地址对 Android / iOS / 电视端可能返回不同 Location。只按 path
+// 缓存会把一个客户端的直链发给另一个客户端，表现为随机 403。
+func loopbackDirectLinkCacheKey(raw, userAgent string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u == nil || u.Host == "" {
 		return ""
 	}
-	normalized := strings.ToLower(u.Scheme) + "://" + canonicalHostPort(u) + u.EscapedPath()
+	normalized := strings.ToLower(u.Scheme) + "://" + canonicalHostPort(u) + u.EscapedPath() + "|ua:" + strings.TrimSpace(userAgent)
 	sum := sha256.Sum256([]byte(normalized))
 	return hex.EncodeToString(sum[:16])
 }
@@ -568,7 +572,7 @@ func (s *StreamService) resolveLoopbackDirectURL(ctx context.Context, raw, userA
 	}
 	target := current.String()
 	ttl := loopbackDirectLinkCacheTTL(ctx, s.repo)
-	key := loopbackDirectLinkCacheKey(target)
+	key := loopbackDirectLinkCacheKey(target, userAgent)
 	now := time.Now()
 	if ttl > 0 && key != "" {
 		cached, state := loopbackDirectLinkCache.get(key, now, loopbackDirectLinkCacheExpiryMargin)
@@ -722,7 +726,10 @@ func (s *StreamService) serveLoopbackPlaybackTarget(w http.ResponseWriter, r *ht
 // 就是这么来的。现在改成返回 ok=false，由调用方写 502。
 func guardLoopbackRedirect(target string) (string, bool) {
 	u, err := url.Parse(strings.TrimSpace(target))
-	if err != nil || u == nil || !u.IsAbs() || !loopbackHostname(u.Hostname()) {
+	if err != nil || u == nil || u.Host == "" {
+		return target, true
+	}
+	if !loopbackHostname(u.Hostname()) {
 		return target, true
 	}
 	return target, false

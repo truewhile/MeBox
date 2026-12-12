@@ -22,7 +22,7 @@ func (e *EmbyService) ItemCounts(ctx context.Context, userID string) (map[string
 	}
 
 	base := func() *gorm.DB {
-		q := e.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("deleted_at IS NULL")
+		q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("deleted_at IS NULL"))
 		return e.applyUserMediaVisibility(ctx, q, userID)
 	}
 
@@ -63,9 +63,9 @@ func (e *EmbyService) ItemCounts(ctx context.Context, userID string) (map[string
 }
 
 func (e *EmbyService) countVisibleSeries(ctx context.Context, userID string) (int, error) {
-	q := e.repo.DB.WithContext(ctx).Model(&model.Media{}).
+	q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).
 		Select("id, library_id, series_id, title, original_name, path, season_num, episode_num").
-		Where("season_num > 0 OR episode_num > 0")
+		Where("season_num > 0 OR episode_num > 0"))
 	q = e.applyUserMediaVisibility(ctx, q, userID)
 
 	seen := map[string]struct{}{}

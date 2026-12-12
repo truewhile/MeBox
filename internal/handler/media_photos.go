@@ -17,8 +17,9 @@ import (
 // mediaPhotoItem 是详情页剧照墙的一项：磁盘上的文件名 + 可直接喂给 <img> 的
 // 同源地址（带上 index，客户端不需要知道磁盘布局）。
 type mediaPhotoItem struct {
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	Version string `json:"version,omitempty"`
 }
 
 // listMediaPhotosHandler 处理 GET /api/media/:id/photos。
@@ -36,8 +37,9 @@ func listMediaPhotosHandler(svc *service.Container) gin.HandlerFunc {
 		items := make([]mediaPhotoItem, 0, len(files))
 		for i, file := range files {
 			items = append(items, mediaPhotoItem{
-				Name: file.Name,
-				URL:  fmt.Sprintf("/api/media/%s/photos/%d", url.PathEscape(media.ID), i),
+				Name:    file.Name,
+				URL:     fmt.Sprintf("/api/media/%s/photos/%d", url.PathEscape(media.ID), i),
+				Version: file.Version,
 			})
 		}
 		c.JSON(http.StatusOK, gin.H{"items": items})
@@ -65,7 +67,19 @@ func mediaPhotoHandler(svc *service.Container) gin.HandlerFunc {
 			c.JSON(http.StatusNotFound, gin.H{"error": "photo not found"})
 			return
 		}
-		serveMediaPhoto(c, files[index].Path)
+		photo := files[index]
+		if info, statErr := os.Stat(photo.Path); statErr != nil || !info.Mode().IsRegular() {
+			c.JSON(http.StatusNotFound, gin.H{"error": "photo not found"})
+			return
+		}
+		// 走统一图片代理：maxWidth/maxHeight/quality 会生效，剧照大图和缩略图
+		// 不再下载原始 4K 文件；缓存键天然包含文件内容版本。
+		if svc.ImageProxy != nil {
+			if err := svc.ImageProxy.Serve(c.Request.Context(), c.Writer, c.Request, photo.Path); err == nil {
+				return
+			}
+		}
+		serveMediaPhoto(c, photo.Path)
 	}
 }
 

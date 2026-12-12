@@ -167,14 +167,18 @@ func (s *AuthSessionService) RevokeByUserExcept(ctx context.Context, userID, kee
 // EnforceDeviceLimit 撤销同一用户、同一设备标识下最早创建的会话，只保留最新
 // 的 limit 个（含刚创建的那个）。
 //
-// 网页 / Emby 兼容层登录没有独立设备标识，共用同一个设备标识，因此「最大同时
-// 登录终端」仍然按旧口径约束这类登录；移动端每台设备用自己的 device_id，
-// 互不影响（见 TokenService.storeRefreshToken 的注释）。
-func (s *AuthSessionService) EnforceDeviceLimit(ctx context.Context, userID, deviceID string, limit int) error {
+// 网页登录共用一个 "web" 设备标识，因此「最大同时登录终端」仍按旧口径约束
+// 这类登录；移动端和 Emby 客户端各自使用请求里的 device_id，互不影响。
+// keepSessionID 用来保证刚创建的会话不会被时间戳精度问题误删。
+func (s *AuthSessionService) EnforceDeviceLimit(ctx context.Context, userID, deviceID string, limit int, keepSessionID ...string) error {
 	userID = strings.TrimSpace(userID)
 	deviceID = strings.TrimSpace(deviceID)
 	if userID == "" || deviceID == "" || limit < 1 {
 		return nil
+	}
+	keep := ""
+	if len(keepSessionID) > 0 {
+		keep = strings.TrimSpace(keepSessionID[0])
 	}
 	sessions, err := s.repo.AuthSession.ListByDevice(ctx, userID, deviceID)
 	if err != nil {
@@ -193,12 +197,22 @@ func (s *AuthSessionService) EnforceDeviceLimit(ctx context.Context, userID, dev
 		if !active[i].CreatedAt.Equal(active[j].CreatedAt) {
 			return active[i].CreatedAt.After(active[j].CreatedAt)
 		}
+		if !active[i].LastUsedAt.Equal(active[j].LastUsedAt) {
+			return active[i].LastUsedAt.After(active[j].LastUsedAt)
+		}
 		return active[i].ID > active[j].ID
 	})
-	for i := limit; i < len(active); i++ {
+	// keep 明确指定「刚创建的这次会话」时，即使时间戳精度不足以区分先后，
+	// 也绝不把它踢掉；否则登录响应会立刻带一个已撤销的 sid。
+	remaining := len(active)
+	for i := len(active) - 1; i >= 0 && remaining > limit; i-- {
+		if keep != "" && active[i].ID == keep {
+			continue
+		}
 		if err := s.Revoke(ctx, active[i].ID); err != nil {
 			return err
 		}
+		remaining--
 	}
 	return nil
 }

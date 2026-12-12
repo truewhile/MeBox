@@ -44,7 +44,7 @@ func (e *EmbyService) findSeriesGroup(ctx context.Context, id, userID string) (e
 		return e.findVirtualSeriesGroup(ctx, id, userID)
 	}
 	var rows []model.Media
-	q := e.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("season_num > 0 OR episode_num > 0")
+	q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("season_num > 0 OR episode_num > 0"))
 	q = e.applyUserMediaVisibility(ctx, q, userID)
 	q = q.Where("series_id = ?", id)
 	if err := q.Order("media.season_num asc, media.episode_num asc, media.episode_fraction asc, media.created_at asc").Limit(embySeriesGroupingLimit).Find(&rows).Error; err != nil {
@@ -146,9 +146,9 @@ func (e *EmbyService) findSeasonGroupBySeriesCandidates(ctx context.Context, id,
 		SeasonNum int
 	}
 	var candidates []seasonCandidate
-	q := e.repo.DB.WithContext(ctx).Model(&model.Media{}).
+	q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).
 		Select("DISTINCT series_id, season_num").
-		Where("series_id <> '' AND (season_num > 0 OR episode_num > 0)")
+		Where("series_id <> '' AND (season_num > 0 OR episode_num > 0)"))
 	q = e.applyUserMediaVisibility(ctx, q, userID)
 	if err := q.Find(&candidates).Error; err != nil {
 		return embySeasonGroup{}, false, err
@@ -175,8 +175,8 @@ func (e *EmbyService) findSeasonGroupBySeriesCandidates(ctx context.Context, id,
 // set) and returns the one matching the virtual season id.
 func (e *EmbyService) seasonGroupForSeries(ctx context.Context, id, seriesID, userID string) (embySeasonGroup, bool, error) {
 	var rows []model.Media
-	rq := e.repo.DB.WithContext(ctx).Model(&model.Media{}).
-		Where("series_id = ? AND (season_num > 0 OR episode_num > 0)", seriesID)
+	rq := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).
+		Where("series_id = ? AND (season_num > 0 OR episode_num > 0)", seriesID))
 	rq = e.applyUserMediaVisibility(ctx, rq, userID)
 	if err := rq.
 		Order("media.season_num asc, media.episode_num asc, media.episode_fraction asc, media.created_at asc").
@@ -236,8 +236,8 @@ func (e *EmbyService) loadVirtualSeriesGroups(ctx context.Context, userID string
 		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		var rows []model.Media
-		q := e.repo.DB.WithContext(loadCtx).Model(&model.Media{}).
-			Where("(series_id IS NULL OR series_id = '') AND (season_num > 0 OR episode_num > 0)")
+		q := embyPrimaryMediaOnly(e.repo.DB.WithContext(loadCtx).Model(&model.Media{}).
+			Where("(series_id IS NULL OR series_id = '') AND (season_num > 0 OR episode_num > 0)"))
 		q = e.applyUserMediaVisibility(loadCtx, q, userID)
 		if err := q.
 			Order("media.season_num asc, media.episode_num asc, media.episode_fraction asc, media.created_at asc").

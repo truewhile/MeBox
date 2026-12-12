@@ -64,6 +64,19 @@ func EmbyAuthRequired(secret string) gin.HandlerFunc {
 			return
 		}
 
+		if sid := strings.TrimSpace(claims.Sid); sid != "" {
+			if err := ValidateAuthSession(c.Request.Context(), sid, claims.UserID); err != nil {
+				if errors.Is(err, ErrSessionUnavailable) {
+					c.JSON(http.StatusServiceUnavailable, gin.H{"Code": 50303, "Message": "auth session unavailable"})
+					c.Abort()
+					return
+				}
+				c.JSON(http.StatusUnauthorized, gin.H{"Code": 40104, "Message": "auth session revoked"})
+				c.Abort()
+				return
+			}
+			c.Set(CtxAuthSessionID, sid)
+		}
 		c.Set(EmbyCtxUserID, claims.UserID)
 		c.Set(CtxUserID, claims.UserID)
 		c.Set(CtxUserRole, claims.Role)

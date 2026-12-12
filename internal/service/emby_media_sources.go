@@ -31,9 +31,9 @@ func (e *EmbyService) mediaVersionSiblings(ctx context.Context, m *model.Media) 
 	if len(libraryIDs) == 0 {
 		libraryIDs = []string{m.LibraryID}
 	}
-	q := e.repo.DB.WithContext(ctx).Model(&model.Media{}).
+	q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).
 		Where("library_id IN ?", libraryIDs).
-		Where("season_num = ? AND episode_num = ? AND episode_fraction = ?", m.SeasonNum, m.EpisodeNum, m.EpisodeFraction)
+		Where("season_num = ? AND episode_num = ? AND episode_fraction = ?", m.SeasonNum, m.EpisodeNum, m.EpisodeFraction))
 	if m.TMDbID > 0 {
 		q = q.Where("tm_db_id = ?", m.TMDbID)
 	} else if m.BangumiID > 0 {

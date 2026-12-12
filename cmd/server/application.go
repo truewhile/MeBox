@@ -141,6 +141,13 @@ func (a *application) start() error {
 		a.logger.Info("media_people tmdb_person_id backfilled", zap.Int("rows", updated))
 	}
 
+	// 存量库的一次性多段归组：升级后不主动扫描也能把已有 cd2/Part2 归到主条目。
+	if updated, err := a.services.BackfillMediaParts(context.Background()); err != nil {
+		a.logger.Warn("media parts backfill failed", zap.Error(err))
+	} else if updated > 0 {
+		a.logger.Info("media parts backfilled", zap.Int("rows", updated))
+	}
+
 	if err := a.services.Auth.SeedAdmin(context.Background()); err != nil {
 		a.logger.Warn("seed admin failed", zap.Error(err))
 	}

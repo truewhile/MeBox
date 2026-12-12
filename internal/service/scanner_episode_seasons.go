@@ -31,24 +31,36 @@ import (
 const maxPlausibleSeason = 50
 
 var (
-	// seasonFolderRE 匹配「Season 01 / Season 1」这种季文件夹。
-	seasonFolderRE = regexp.MustCompile(`(?i)[\\/]season[\s._-]*(\d{1,2})[\\/]`)
-	// seasonFileNameRE 匹配文件名里的 SxxEyy（S01E93、s1e5）。
-	seasonFileNameRE = regexp.MustCompile(`(?i)[\\/][^\\/]*?s(\d{1,2})e\d{1,4}[^\\/]*$`)
+	// seasonFolderNameRE 只匹配单个目录名「Season 01 / Season 1」。从文件所在
+	// 目录向上找最近的季目录，避免库根或上层目录里恰好有 "Season 1" 时把整库
+	// 都按第一个匹配回正。
+	seasonFolderNameRE = regexp.MustCompile(`(?i)^season[\s._-]*(\d{1,2})(?:[\s._-].*)?$`)
+	// seasonFileNameRE 匹配文件名里的 SxxEyy（S01E93、s1e5），要求前面是
+	// 开头或常见分隔符，降低把 "Series1E01" 误判成季号的概率。
+	seasonFileNameRE = regexp.MustCompile(`(?i)(?:^|[\s._-])s(\d{1,2})e\d{1,4}`)
 )
 
-// explicitSeasonFromPath 从路径里取显式季号：先看季文件夹，再看文件名 SxxEyy。
-// 没有季标记时返回 ok=false。
+// explicitSeasonFromPath 从路径里取显式季号：从文件所在目录向上找最近的
+// Season N 目录；没有目录标记时再看文件名 SxxEyy。没有季标记时返回 ok=false。
 func explicitSeasonFromPath(path string) (season int, ok bool) {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	path = filepath.Clean(strings.TrimSpace(path))
+	if path == "" || path == "." {
 		return 0, false
 	}
-	if m := seasonFolderRE.FindStringSubmatch(path); m != nil {
-		season, _ = strconv.Atoi(m[1])
-		return season, true
+	dir := filepath.Dir(path)
+	for {
+		base := filepath.Base(dir)
+		if m := seasonFolderNameRE.FindStringSubmatch(base); m != nil {
+			season, _ = strconv.Atoi(m[1])
+			return season, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
 	}
-	if m := seasonFileNameRE.FindStringSubmatch(path); m != nil {
+	if m := seasonFileNameRE.FindStringSubmatch(filepath.Base(path)); m != nil {
 		season, _ = strconv.Atoi(m[1])
 		return season, true
 	}

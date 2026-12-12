@@ -43,7 +43,7 @@ export function MediaDetailPhotos({ media }: MediaDetailPhotosProps) {
     <div className="space-y-3">
       <div className="overflow-hidden rounded-2xl border border-gray-200 bg-gray-50">
         <img
-          src={imageURL(current.url, media.updated_at, ARTWORK.backdropHero)}
+          src={imageURL(current.url, current.version || media.updated_at, ARTWORK.backdropHero)}
           alt={current.name}
           decoding="async"
           className="aspect-[16/9] w-full object-cover"
@@ -64,7 +64,7 @@ export function MediaDetailPhotos({ media }: MediaDetailPhotosProps) {
               title={photo.name}
             >
               <img
-                src={imageURL(photo.url, media.updated_at, ARTWORK.backdropStrip)}
+                src={imageURL(photo.url, photo.version || media.updated_at, ARTWORK.backdropStrip)}
                 alt={photo.name}
                 loading="lazy"
                 decoding="async"

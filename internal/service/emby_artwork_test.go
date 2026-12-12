@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/truewhile/MeBox/internal/model"
@@ -94,8 +95,10 @@ func TestViewsAdvertisesPrimaryImageWhenLibraryHasCover(t *testing.T) {
 	if !ok {
 		t.Fatalf("library with cover should have ImageTags, got %#v", found[withCover.ID]["ImageTags"])
 	}
-	if withImageTags["Primary"] != withCover.ID {
-		t.Fatalf("library with cover should advertise ImageTags.Primary, got %#v", withImageTags)
+	// 成员海报拼图的 tag 是「库 ID + 内容指纹」；库内容变化时 tag 必须变化，
+	// 不能再用固定库 ID 让客户端永远吃旧封面缓存。
+	if tag := withImageTags["Primary"]; tag == "" || !strings.HasPrefix(tag, withCover.ID) {
+		t.Fatalf("library with cover should advertise ImageTags.Primary with library id prefix, got %#v", withImageTags)
 	}
 
 	emptyTags, ok := found[noCover.ID]["ImageTags"].(map[string]string)

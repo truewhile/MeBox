@@ -31,7 +31,7 @@ import (
 // 覆盖 -cd2 / -CD2 / -cd-2 / -disc2 / -part2 / " Part2" / -pt2 / -vol3 等写法：
 // 分隔符（空格、点、下划线、连字符）→ 关键字 → 可选分隔符 → 段号。
 // 段号限定 1-3 位，避免把 "Movie 2024" 这类年份当成段号。
-var mediaPartSuffixPattern = regexp.MustCompile(`(?i)[\s._-](cd|disc|disk|part|pt|vol|volume)[\s._-]?(\d{1,3})$`)
+var mediaPartSuffixPattern = regexp.MustCompile(`(?i)[\s._-](cd|disc|disk|part|pt|vol|volume)[\s._-]*(\d{1,3})$`)
 
 // SplitMediaPartName 把文件名拆成 (base, 段号)。
 //
@@ -156,11 +156,22 @@ type MediaPartUpdate = repository.MediaPartUpdate
 // 规则：同组里段号最小的行是主段（不是「段号必须等于 1」—— 只有 cd2 没有
 // 主文件时也得有一条主段，否则这部片会从库里消失）。值没变的行不返回，
 // 避免每次扫描都写一遍全库。
+//
+// 同名续集保护：文件名只差 Part N / Vol N 的两条行，并不一定是同一部片的
+// 分段。两条行都已有不同的非零 tm_db_id，或年份不一致时，视为不同
+// 作品，全部保持主段、不写 PartGroup，避免把《死亡圣器 下》藏进《上》的
+// 「第 2 段」。一方元数据为空时仍允许归组，兼容「主文件已刮、分段待刮」的
+// 中间状态。
 func ComputeMediaPartUpdates(lib *model.Library, rows []repository.MediaPartRow) []repository.MediaPartUpdate {
 	if len(rows) == 0 {
 		return nil
 	}
-	groups := make(map[string]int, len(rows))
+	type groupPlan struct {
+		minIndex int
+		split    bool
+	}
+	groups := make(map[string]*groupPlan, len(rows))
+	groupRows := make(map[string][]int, len(rows))
 	identities := make([]mediaPartIdentity, len(rows))
 	for i, row := range rows {
 		identity := mediaPartIdentityFor(row.Path, libraryRootForMediaPath(lib, row.Path), row.RelativePath)
@@ -168,14 +179,50 @@ func ComputeMediaPartUpdates(lib *model.Library, rows []repository.MediaPartRow)
 		if identity.Group == "" {
 			continue
 		}
-		if minIndex, ok := groups[identity.Group]; !ok || identity.Index < minIndex {
-			groups[identity.Group] = identity.Index
+		plan := groups[identity.Group]
+		if plan == nil {
+			plan = &groupPlan{minIndex: identity.Index}
+			groups[identity.Group] = plan
+		} else if identity.Index < plan.minIndex {
+			plan.minIndex = identity.Index
+		}
+		groupRows[identity.Group] = append(groupRows[identity.Group], i)
+	}
+	for group, plan := range groups {
+		tmdbIDs := make(map[int]struct{}, 2)
+		minYear, maxYear := 0, 0
+		for _, idx := range groupRows[group] {
+			row := rows[idx]
+			if row.TMDbID > 0 {
+				tmdbIDs[row.TMDbID] = struct{}{}
+			}
+			if row.Year > 0 {
+				if minYear == 0 || row.Year < minYear {
+					minYear = row.Year
+				}
+				if row.Year > maxYear {
+					maxYear = row.Year
+				}
+			}
+		}
+		if len(tmdbIDs) > 1 || (minYear > 0 && maxYear > minYear) {
+			plan.split = true
 		}
 	}
+
 	updates := make([]repository.MediaPartUpdate, 0, len(rows))
 	for i, row := range rows {
 		identity := identities[i]
-		primary := identity.Group == "" || groups[identity.Group] == identity.Index
+		primary := true
+		if identity.Group != "" {
+			plan := groups[identity.Group]
+			if plan != nil && plan.split {
+				// 这不是分段，而是同名续集：清掉组键，两条都继续以独立媒体出现。
+				identity = mediaPartIdentity{Index: 1}
+			} else if plan != nil {
+				primary = plan.minIndex == identity.Index
+			}
+		}
 		if row.PartGroup == identity.Group && row.PartIndex == identity.Index && row.IsPrimary == primary {
 			continue
 		}

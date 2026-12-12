@@ -16,7 +16,7 @@ func (e *EmbyService) mediaItems(ctx context.Context, p ItemsParams) (map[string
 	if e.cache != nil && e.cache.GetJSON(ctx, cacheKey, &cached) {
 		return map[string]any{"Items": cached.Items, "TotalRecordCount": cached.TotalRecordCount, "StartIndex": cached.StartIndex}, nil
 	}
-	q := e.repo.DB.WithContext(ctx).Model(&model.Media{})
+	q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}))
 	q = e.applyUserMediaVisibility(ctx, q, p.UserID)
 	if p.ParentID != "" {
 		q = q.Where("library_id IN ? OR series_id = ?", e.mergedLibraryIDs(ctx, p.ParentID), p.ParentID)
@@ -263,7 +263,7 @@ func (e *EmbyService) seriesItemsForLibrary(ctx context.Context, libraryID strin
 		}, nil
 	}
 
-	q := e.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("season_num > 0 OR episode_num > 0")
+	q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("season_num > 0 OR episode_num > 0"))
 	q = e.applyUserMediaVisibility(ctx, q, p.UserID)
 	if libraryID != "" {
 		q = q.Where("library_id IN ?", e.mergedLibraryIDs(ctx, libraryID))

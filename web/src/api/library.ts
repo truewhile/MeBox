@@ -46,6 +46,8 @@ export interface LibraryRootInput {
 export interface MediaPhoto {
   name: string
   url: string
+  /** 文件大小 + mtime 指纹；剧照替换后用它失效浏览器缓存。 */
+  version?: string
 }
 
 export interface ManualScrapeCandidate {

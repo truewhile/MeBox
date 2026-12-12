@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 )
 
 func metadataFromArtwork(mediaPath, showBaseDir, libraryRoot string) *LocalMetadata {
@@ -328,24 +330,53 @@ func looseArtworkFallbackAllowed(dir, libraryRoot string) bool {
 // countMediaFilesInDir counts the video files directly inside dir, stopping once
 // more than one is found. It walks the real directory rather than reusing the
 // loose-image glob because a shared folder may contain no images at all.
+var mediaDirCountCache = struct {
+	mu    sync.Mutex
+	items map[string]mediaDirCountEntry
+}{items: make(map[string]mediaDirCountEntry)}
+
+type mediaDirCountEntry struct {
+	count     int
+	expiresAt time.Time
+}
+
+const mediaDirCountTTL = 30 * time.Second
+
+// countMediaFilesInDir 判断平铺目录里是否有多部媒体。结果缓存 30 秒：
+// 平铺目录里每个媒体都会调用一次，缓存前是 O(n²) 次 ReadDir。
 func countMediaFilesInDir(dir string) int {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0
+	key := filepath.Clean(dir)
+	now := time.Now()
+	mediaDirCountCache.mu.Lock()
+	if entry, ok := mediaDirCountCache.items[key]; ok && now.Before(entry.expiresAt) {
+		mediaDirCountCache.mu.Unlock()
+		return entry.count
 	}
+	mediaDirCountCache.mu.Unlock()
+
+	entries, err := os.ReadDir(key)
 	count := 0
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		if _, ok := videoExtensions[strings.ToLower(filepath.Ext(entry.Name()))]; !ok {
-			continue
-		}
-		count++
-		if count > 1 {
-			return count
+	if err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			if _, ok := videoExtensions[strings.ToLower(filepath.Ext(entry.Name()))]; !ok {
+				continue
+			}
+			count++
+			if count > 1 {
+				break
+			}
 		}
 	}
+
+	mediaDirCountCache.mu.Lock()
+	if len(mediaDirCountCache.items) > 4000 {
+		mediaDirCountCache.items = make(map[string]mediaDirCountEntry)
+	}
+	mediaDirCountCache.items[key] = mediaDirCountEntry{count: count, expiresAt: now.Add(mediaDirCountTTL)}
+	mediaDirCountCache.mu.Unlock()
 	return count
 }
 

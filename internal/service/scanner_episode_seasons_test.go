@@ -7,6 +7,30 @@ import (
 	"github.com/truewhile/MeBox/internal/model"
 )
 
+func TestExplicitSeasonFromPathUsesNearestParent(t *testing.T) {
+	cases := []struct {
+		path string
+		want int
+	}{
+		{filepath.FromSlash("/media/Season 1/Show/Season 2/Show.S02E01.mkv"), 2},
+		{filepath.FromSlash("/media/Season 1/Show/Show.S01E01.mkv"), 1},
+		{filepath.FromSlash("/media/Show/Show.S03E05.1080p.mkv"), 3},
+		{filepath.FromSlash("/media/Show/第 5 集.mkv"), 0},
+	}
+	for _, c := range cases {
+		got, ok := explicitSeasonFromPath(c.path)
+		if c.want == 0 {
+			if ok {
+				t.Fatalf("%q -> %d, want no explicit season", c.path, got)
+			}
+			continue
+		}
+		if !ok || got != c.want {
+			t.Fatalf("%q -> (%d,%v), want %d", c.path, got, ok, c.want)
+		}
+	}
+}
+
 // TestReconcileEpisodeSeasonsFixesDriftedSeason 守住「文件名 S01、库里 season 3」
 // 这种远端季划分写偏的数据：扫描收尾必须按路径回正。
 func TestReconcileEpisodeSeasonsFixesDriftedSeason(t *testing.T) {

@@ -21,9 +21,9 @@ func (e *EmbyService) movieLibraryHasEpisodicContent(ctx context.Context, librar
 	if clause == "" {
 		return false, nil
 	}
-	q := e.repo.DB.WithContext(ctx).Model(&model.Media{}).
+	q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).
 		Where("library_id IN ?", e.mergedLibraryIDs(ctx, libraryID)).
-		Where("(season_num > 0 OR episode_num > 0) AND ("+clause+")", args...)
+		Where("(season_num > 0 OR episode_num > 0) AND ("+clause+")", args...))
 	var count int64
 	if err := q.Limit(1).Count(&count).Error; err != nil {
 		return false, err
@@ -49,6 +49,7 @@ func (e *EmbyService) movieLibraryItems(ctx context.Context, p ItemsParams) (map
 
 	libIDs := e.mergedLibraryIDs(ctx, p.ParentID)
 	apply := func(q *gorm.DB) *gorm.DB {
+		q = embyPrimaryMediaOnly(q)
 		q = e.applyUserMediaVisibility(ctx, q, p.UserID)
 		q = q.Where("library_id IN ?", libIDs)
 		if p.SearchTerm != "" {

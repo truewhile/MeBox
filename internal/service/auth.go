@@ -100,7 +100,7 @@ func (s *AuthService) issueLoginTokens(ctx context.Context, u *model.User, bestE
 			sessionID = session.ID
 			// 「最大同时登录终端」按设备标识裁剪；网页登录共用同一个标识，
 			// 与历史口径一致（移动端每台设备各自独立，不受影响）。
-			if err := sessions.EnforceDeviceLimit(ctx, u.ID, LoginSessionDeviceID, maxActiveLoginClients(ctx, s.repo)); err != nil && s.log != nil {
+			if err := sessions.EnforceDeviceLimit(ctx, u.ID, LoginSessionDeviceID, maxActiveLoginClients(ctx, s.repo), session.ID); err != nil && s.log != nil {
 				s.log.Warn("enforce login session limit failed", zap.String("user_id", u.ID), zap.Error(err))
 			}
 		}
@@ -120,6 +120,47 @@ func (s *AuthService) issueLoginTokens(ctx context.Context, u *model.User, bestE
 		_ = sessions.Revoke(ctx, sessionID)
 	}
 	return pair, err
+}
+
+// IssueEmbyTokenWithSession 为 Emby/Jellyfin 客户端登录创建独立设备会话，
+// 并签发带 sid 的长期 token。
+//
+// 与 AuthService.Login 的区别：不签发 refresh token（Emby 协议不用），会话
+// 使用请求里的真实 DeviceId/Client，不再占用网页登录共用的 "web" 设备名额。
+// 会话创建失败时返回错误，由调用方决定是否退回无 sid 的旧 token。
+func (s *AuthService) IssueEmbyTokenWithSession(ctx context.Context, u *model.User, in CreateAuthSessionInput) (string, error) {
+	if s == nil || u == nil {
+		return "", errors.New("user required")
+	}
+	if s.tokenSvc == nil {
+		return "", errors.New("token service unavailable")
+	}
+	sessions := s.sessionService()
+	if sessions == nil {
+		// 没有会话仓储时保留旧行为，至少让客户端能登录。
+		return s.IssueEmbyToken(u)
+	}
+	in.UserID = u.ID
+	in.DeviceID = strings.TrimSpace(in.DeviceID)
+	if len(in.DeviceID) > 128 || !validDeviceID(in.DeviceID) {
+		in.DeviceID = "emby"
+	}
+	if strings.TrimSpace(in.ClientName) == "" {
+		in.ClientName = "Emby"
+	}
+	session, err := sessions.Create(ctx, in)
+	if err != nil {
+		return "", err
+	}
+	if err := sessions.EnforceDeviceLimit(ctx, u.ID, in.DeviceID, maxActiveLoginClients(ctx, s.repo), session.ID); err != nil && s.log != nil {
+		s.log.Warn("enforce emby session limit failed", zap.String("user_id", u.ID), zap.Error(err))
+	}
+	token, err := s.tokenSvc.IssueEmbyTokenForSession(u.ID, u.Role, u.Tier, session.ID)
+	if err != nil {
+		_ = sessions.Revoke(ctx, session.ID)
+		return "", err
+	}
+	return token, nil
 }
 
 // Common service-level errors.

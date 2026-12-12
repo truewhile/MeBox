@@ -28,9 +28,13 @@ import (
 func TestQueueLibraryRootScanImportsNewLibraryMedia(t *testing.T) {
 	// The scanner and polling loop use separate connections; :memory: gives
 	// each connection its own empty database.
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "scan.db")+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"), &gorm.Config{})
+	dbPath := filepath.Join(t.TempDir(), "scan.db")
+	db, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
 	}
 	if err := db.AutoMigrate(&model.Library{}, &model.LibraryRoot{}, &model.Media{}); err != nil {
 		t.Fatal(err)
@@ -61,7 +65,18 @@ func TestQueueLibraryRootScanImportsNewLibraryMedia(t *testing.T) {
 			t.Fatal(err)
 		}
 		if count == 1 {
-			return
+			// 入库计数先变 1，扫描收尾（归组/缓存失效/补采）可能还在跑。
+			// 等 scan 锁释放后再返回，避免 Windows 上 TempDir 清理时文件仍被占用。
+			scanKey := lib.ID + ":" + libWithRoots.Roots[0].ID
+			for time.Now().Before(deadline) {
+				release, ok := scanner.TryBeginLocalScan(scanKey)
+				if ok {
+					release()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatal("initial library scan imported media but did not finish")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -106,16 +121,16 @@ func TestListLibrariesHidesAdultDirectoriesUnlessAdminRequestsAll(t *testing.T) 
 		t.Fatalf("watching library list should hide adult directories, got %#v", visible)
 	}
 
-		all := requestLibraries(t, svc, viewer.ID, "admin", "/api/libraries?include_hidden=1")
-		if len(all) != 2 {
-			t.Fatalf("admin include_hidden list should keep management access, got %#v", all)
-		}
-
-		filtered := requestLibraries(t, svc, viewer.ID, "admin", "/api/libraries?include_hidden=1&ids="+safe.ID)
-		if len(filtered) != 1 || filtered[0].ID != safe.ID {
-			t.Fatalf("ids filter should return only requested library, got %#v", filtered)
-		}
+	all := requestLibraries(t, svc, viewer.ID, "admin", "/api/libraries?include_hidden=1")
+	if len(all) != 2 {
+		t.Fatalf("admin include_hidden list should keep management access, got %#v", all)
 	}
+
+	filtered := requestLibraries(t, svc, viewer.ID, "admin", "/api/libraries?include_hidden=1&ids="+safe.ID)
+	if len(filtered) != 1 || filtered[0].ID != safe.ID {
+		t.Fatalf("ids filter should return only requested library, got %#v", filtered)
+	}
+}
 
 func TestGetLibraryAllowsEmptyLibrary(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -443,11 +458,11 @@ func TestEmptyLibraryListsReturnEmptyArraysNotNull(t *testing.T) {
 		if strings.Contains(body, `"items":null`) {
 			t.Fatalf("%s: empty library returned items:null (crashes frontend): %s", tc.name, body)
 		}
-			if !strings.Contains(body, `"items":[]`) {
-				t.Fatalf("%s: expected items:[] for empty library, got %s", tc.name, body)
-			}
+		if !strings.Contains(body, `"items":[]`) {
+			t.Fatalf("%s: expected items:[] for empty library, got %s", tc.name, body)
 		}
 	}
+}
 
 func TestSearchMediaGroupsSeriesBeforeLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -467,22 +482,22 @@ func TestSearchMediaGroupsSeriesBeforeLimit(t *testing.T) {
 	now := time.Now()
 	rows := []model.Media{
 		{
-			Base:       model.Base{ID: "dbkai-ep-1", CreatedAt: now.Add(-2 * time.Minute), UpdatedAt: now.Add(-2 * time.Minute)},
+			Base:      model.Base{ID: "dbkai-ep-1", CreatedAt: now.Add(-2 * time.Minute), UpdatedAt: now.Add(-2 * time.Minute)},
 			LibraryID: lib.ID, Title: "龙珠改", Path: "/media/anime/龙珠改 (2009)/Season 1/龙珠改.S01E01.mkv",
 			SeasonNum: 1, EpisodeNum: 1, TMDbID: 61709,
 		},
 		{
-			Base:       model.Base{ID: "dbkai-ep-2", CreatedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute)},
+			Base:      model.Base{ID: "dbkai-ep-2", CreatedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute)},
 			LibraryID: lib.ID, Title: "龙珠改", Path: "/media/anime/龙珠改 (2009)/Season 1/龙珠改.S01E02.mkv",
 			SeasonNum: 1, EpisodeNum: 2, TMDbID: 61709,
 		},
 		{
-			Base:       model.Base{ID: "dbkai-ep-3", CreatedAt: now, UpdatedAt: now},
+			Base:      model.Base{ID: "dbkai-ep-3", CreatedAt: now, UpdatedAt: now},
 			LibraryID: lib.ID, Title: "龙珠改", Path: "/media/anime/龙珠改 (2009)/Season 1/龙珠改.S01E03.mkv",
 			SeasonNum: 1, EpisodeNum: 3, TMDbID: 61709,
 		},
 		{
-			Base:       model.Base{ID: "db-movie", CreatedAt: now.Add(-3 * time.Minute), UpdatedAt: now.Add(-3 * time.Minute)},
+			Base:      model.Base{ID: "db-movie", CreatedAt: now.Add(-3 * time.Minute), UpdatedAt: now.Add(-3 * time.Minute)},
 			LibraryID: lib.ID, Title: "龙珠超：布罗利", Path: "/media/anime/龙珠超：布罗利 (2018)/龙珠超：布罗利.mkv",
 			TMDbID: 503314,
 		},

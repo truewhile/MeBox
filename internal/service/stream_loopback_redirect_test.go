@@ -538,6 +538,62 @@ func TestLoopbackPlaybackCacheKeyIgnoresQueryTokens(t *testing.T) {
 	}
 }
 
+// TestLoopbackPlaybackCacheSeparatesUserAgents 守住 UA 指纹：同一个回环目标
+// 对不同播放器可能换出不同 CDN 直链，不能共用一条缓存。
+func TestLoopbackPlaybackCacheSeparatesUserAgents(t *testing.T) {
+	withLoopbackCacheTTL(t, 0)
+	var hits int32
+	cdnA := cdnWithExpiry(10 * time.Minute)
+	cdnB := strings.Replace(cdnA, "SHOW-1001", "SHOW-1001-ios", 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		loc := cdnA
+		if strings.Contains(r.Header.Get("User-Agent"), "iOS") {
+			loc = cdnB
+		}
+		w.Header().Set("Location", loc)
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	repos := directRedirectTestRepo(t)
+	if err := repos.Setting.Set(t.Context(), StrmSettingBaseURL, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	seedCloudSTRMMedia(t, repos, "loop-ua", srv.URL+"/d/library/SHOW-1001.mkv")
+	svc := NewStreamService(&config.Config{}, zap.NewNop(), repos, nil)
+
+	serve := func(ua string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://nas.local:18080/api/stream/loop-ua?api_key=jwt123", nil)
+		req.Header.Set("User-Agent", ua)
+		w := httptest.NewRecorder()
+		_ = svc.ServeFile(w, req, "loop-ua")
+		if w.Code != http.StatusFound {
+			t.Fatalf("%s status = %d", ua, w.Code)
+		}
+		return w.Header().Get("Location")
+	}
+	if got := serve("AndroidPlayer/1.0"); got != cdnA {
+		t.Fatalf("android location = %q, want %q", got, cdnA)
+	}
+	if got := serve("iOSPlayer/1.0"); got != cdnB {
+		t.Fatalf("ios location = %q, want %q", got, cdnB)
+	}
+	if n := atomic.LoadInt32(&hits); n != 2 {
+		t.Fatalf("OpenList HEAD count = %d, want 2 (UA must be part of cache key)", n)
+	}
+}
+
+func TestGuardLoopbackRedirectRejectsProtocolRelative(t *testing.T) {
+	if _, ok := guardLoopbackRedirect("//127.0.0.1:5244/d/library/SHOW-1001.mkv"); ok {
+		t.Fatal("protocol-relative loopback target must be rejected")
+	}
+	if _, ok := guardLoopbackRedirect("//cdn.example.test/media/a.mkv"); !ok {
+		t.Fatal("protocol-relative public target should be allowed")
+	}
+}
+
 func TestLoopbackPlaybackSkipsCacheWhenTTLZero(t *testing.T) {
 	withLoopbackCacheTTL(t, 0)
 	cdn := cdnWithExpiry(10 * time.Minute)

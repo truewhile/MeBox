@@ -120,6 +120,43 @@ func TestLoginCreatesAuthSessionForRefreshToken(t *testing.T) {
 	}
 }
 
+// TestEmbyTokenBoundToSession ③：Emby 登录不能只发一个无 sid 的长期 token；
+// 会话被撤销后，Emby token 必须立即失效。
+func TestEmbyTokenBoundToSession(t *testing.T) {
+	ctx := context.Background()
+	_, auth, sessions, tokens, repos := newAuthChainTestEnv(t)
+	user := seedLoginUser(t, repos, "emby@example.com", "password")
+
+	token, err := auth.IssueEmbyTokenWithSession(ctx, user, CreateAuthSessionInput{
+		DeviceID:   "emby-device-1",
+		DeviceName: "Living Room TV",
+		ClientName: "Infuse",
+	})
+	if err != nil {
+		t.Fatalf("issue emby token: %v", err)
+	}
+	claims, err := tokens.ValidateAccessToken(token)
+	if err != nil {
+		t.Fatalf("validate emby token: %v", err)
+	}
+	if claims.Sid == "" {
+		t.Fatal("emby token missing sid")
+	}
+	session, err := sessions.Validate(ctx, claims.Sid, user.ID)
+	if err != nil || session == nil {
+		t.Fatalf("session validate: %v", err)
+	}
+	if session.DeviceID != "emby-device-1" || session.ClientName != "Infuse" {
+		t.Fatalf("session = %#v, want real device info", session)
+	}
+	if err := sessions.Revoke(ctx, claims.Sid); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, err := sessions.Validate(ctx, claims.Sid, user.ID); err == nil {
+		t.Fatal("revoked emby session still validates")
+	}
+}
+
 // TestLogoutSessionRevokesOnlyThatSession ②：按会话撤销时，该会话名下所有令牌
 // 都变成 revoked，同账号另一次登录不受影响。
 func TestLogoutSessionRevokesOnlyThatSession(t *testing.T) {

@@ -204,6 +204,19 @@ func maxActiveLoginClients(ctx context.Context, repo *repository.Container) int 
 
 // issueAccessToken 签发 JWT Access Token（HS256，60分钟有效期）。
 func (s *TokenService) issueAccessToken(userID, role, tier, sessionID string) (string, error) {
+	return s.issueAccessTokenWithDuration(userID, role, tier, sessionID, AccessTokenDuration)
+}
+
+// IssueEmbyTokenForSession 为 Emby/Jellyfin 客户端签发长期 token，并绑定
+// auth_sessions 的 sid，使会话撤销（踢设备/改密）能立即让 Emby 令牌失效。
+func (s *TokenService) IssueEmbyTokenForSession(userID, role, tier, sessionID string) (string, error) {
+	if s == nil {
+		return "", errors.New("token service unavailable")
+	}
+	return s.issueAccessTokenWithDuration(userID, role, tier, sessionID, EmbyTokenDuration)
+}
+
+func (s *TokenService) issueAccessTokenWithDuration(userID, role, tier, sessionID string, duration time.Duration) (string, error) {
 	claims := Claims{
 		UserID: userID,
 		Role:   role,
@@ -211,7 +224,7 @@ func (s *TokenService) issueAccessToken(userID, role, tier, sessionID string) (s
 		Sid:    sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(AccessTokenDuration)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(duration)),
 			Issuer:    "mebox",
 			Subject:   userID,
 		},

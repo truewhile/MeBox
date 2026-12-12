@@ -259,6 +259,14 @@ func (e *EmbyService) SimilarItems(ctx context.Context, mediaID, userID string, 
 	if err != nil {
 		return nil, err
 	}
+	// 相似推荐同样是列表语义：cd2/Part2 不能作为独立卡片出现。
+	primaryRows := rows[:0]
+	for i := range rows {
+		if rows[i].IsPrimary {
+			primaryRows = append(primaryRows, rows[i])
+		}
+	}
+	rows = primaryRows
 	// Bug 3 fix: use payloadsForMedia which attaches the request-scoped payload
 	// cache (withPayloadCache + prefetchPayloadCache) to avoid N+1 DB queries.
 	items, err := e.payloadsForMedia(ctx, rows, userID)

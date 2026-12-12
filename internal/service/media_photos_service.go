@@ -13,13 +13,15 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 // MediaPhotoFile 是详情页剧照墙上的一张图（磁盘上的实体文件）。
 type MediaPhotoFile struct {
-	Name string
-	Path string
+	Name    string
+	Path    string
+	Version string
 }
 
 // MediaPhotoFiles 列出一部媒体的剧照：
@@ -43,7 +45,7 @@ func MediaPhotoFiles(mediaPath string) []MediaPhotoFile {
 	if stem != "" {
 		sibling := filepath.Join(dir, stem+"-fanart.jpg")
 		if fileExistsRegular(sibling) {
-			out = append(out, MediaPhotoFile{Name: filepath.Base(sibling), Path: sibling})
+			out = append(out, MediaPhotoFile{Name: filepath.Base(sibling), Path: sibling, Version: mediaPhotoVersion(sibling)})
 		}
 	}
 	entries, err := os.ReadDir(filepath.Join(dir, "extrafanart"))
@@ -66,9 +68,19 @@ func MediaPhotoFiles(mediaPath string) []MediaPhotoFile {
 		if !fileExistsRegular(full) {
 			continue
 		}
-		out = append(out, MediaPhotoFile{Name: name, Path: full})
+		out = append(out, MediaPhotoFile{Name: name, Path: full, Version: mediaPhotoVersion(full)})
 	}
 	return out
+}
+
+// mediaPhotoVersion 用文件大小 + 修改时间给前端做缓存版本号；文件替换/新增后
+// URL 会变化，不会继续吃 30 天 immutable 缓存。
+func mediaPhotoVersion(path string) string {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	return strconv.FormatInt(info.Size(), 10) + "-" + strconv.FormatInt(info.ModTime().UnixNano(), 10)
 }
 
 func fileExistsRegular(path string) bool {

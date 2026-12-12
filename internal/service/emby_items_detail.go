@@ -222,7 +222,7 @@ func (e *EmbyService) loadLatestItems(ctx context.Context, userID, parentID stri
 		}
 		return embyLatestCacheValue{Items: out}, nil
 	}
-	q := e.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("deleted_at IS NULL")
+	q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).Where("deleted_at IS NULL"))
 	q = e.applyUserMediaVisibility(ctx, q, userID)
 	if parentID != "" {
 		if episodic, err := e.libraryIsEpisodic(ctx, parentID); err == nil && episodic {
@@ -260,8 +260,8 @@ func (e *EmbyService) latestSeriesItemsForLibrary(ctx context.Context, userID, l
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
-	q := e.repo.DB.WithContext(ctx).Model(&model.Media{}).
-		Where("library_id IN ? AND (season_num > 0 OR episode_num > 0)", e.mergedLibraryIDs(ctx, libraryID))
+	q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Model(&model.Media{}).
+		Where("library_id IN ? AND (season_num > 0 OR episode_num > 0)", e.mergedLibraryIDs(ctx, libraryID)))
 	q = e.applyUserMediaVisibility(ctx, q, userID)
 	var rows []model.Media
 	// 只要最近几部剧的卡片，不要把整库 5 万行拉进内存再丢掉。
@@ -342,7 +342,7 @@ func (e *EmbyService) favoriteItems(ctx context.Context, p ItemsParams) (map[str
 	byID := map[string]*model.Media{}
 	if len(localIDs) > 0 {
 		var medias []model.Media
-		q := e.repo.DB.WithContext(ctx).Where("id IN ?", localIDs)
+		q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Where("id IN ?", localIDs))
 		q = e.applyUserMediaVisibility(ctx, q, p.UserID)
 		if err := q.Find(&medias).Error; err != nil {
 			return nil, err
@@ -511,7 +511,7 @@ func (e *EmbyService) resumableItems(ctx context.Context, p ItemsParams) (map[st
 	byID := map[string]*model.Media{}
 	if len(localIDs) > 0 {
 		var medias []model.Media
-		q := e.repo.DB.WithContext(ctx).Where("id IN ?", localIDs)
+		q := embyPrimaryMediaOnly(e.repo.DB.WithContext(ctx).Where("id IN ?", localIDs))
 		q = e.applyUserMediaVisibility(ctx, q, p.UserID)
 		if err := q.Find(&medias).Error; err != nil {
 			return nil, err
