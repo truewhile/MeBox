@@ -184,6 +184,15 @@ func (r *PersonRepository) AdoptPersonTMDBID(ctx context.Context, personID strin
 		Updates(updates).Error; err != nil {
 		return nil, fmt.Errorf("adopt person %s: %w", personID, err)
 	}
+	// 关系行也要跟着回填：media_people 在人员还没有 tmdb id 时就已经写入，
+	// 此后收养 TMDb id 只更新 persons，会让关系行的 tmdb_person_id 永远停在 0，
+	// 依赖该字段的去重/跳转/缓存全部静默失效。
+	if err := r.db.WithContext(ctx).Model(&model.MediaPerson{}).
+		Where("person_id = ?", personID).
+		Where("tmdb_person_id IS NULL OR tmdb_person_id <> ?", patch.TMDBPersonID).
+		Update("tmdb_person_id", patch.TMDBPersonID).Error; err != nil {
+		return nil, fmt.Errorf("adopt person %s: sync media_people: %w", personID, err)
+	}
 	return r.GetPersonByID(ctx, personID)
 }
 

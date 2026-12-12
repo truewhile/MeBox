@@ -124,10 +124,17 @@ func (a *application) start() error {
 		a.logger.Info("impossible skip segments removed", zap.Int("rows", cleaned))
 	}
 
+	// 一次性回填关系行的 TMDb 人员 ID：关系行是在人员还没有 tmdb id 时写入的，
+	// 收养之后没人回写，media_people.tmdb_person_id 会永远停在 0。
+	if updated, err := a.services.BackfillMediaPersonTMDBIDs(context.Background()); err != nil {
+		a.logger.Warn("media_people tmdb_person_id backfill failed", zap.Error(err))
+	} else if updated > 0 {
+		a.logger.Info("media_people tmdb_person_id backfilled", zap.Int("rows", updated))
+	}
+
 	if err := a.services.Auth.SeedAdmin(context.Background()); err != nil {
 		a.logger.Warn("seed admin failed", zap.Error(err))
 	}
-
 	router := buildRouter(a.cfg, a.logger, a.embyCompatLogger, a.services)
 	a.serverManager = newServerManager(a.cfg, a.logger, router)
 	a.services.ReloadHTTPServer = a.serverManager.Reload
