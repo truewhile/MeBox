@@ -860,3 +860,165 @@ func TestGetMediaItemCachesVersionSiblings(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanVersionTitleKeepsTrailingNumbers(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		// 核心回归：标题尾部编号是作品身份，不能被当成搜索碎片丢掉。
+		{raw: "某系列作品 1", want: "某系列作品 1"},
+		{raw: "某系列作品 10", want: "某系列作品 10"},
+		{raw: "某作品乙 2", want: "某作品乙 2"},
+		// 字幕 / 清晰度 / 编码变体仍然去掉。
+		{raw: "某系列作品 1.chs", want: "某系列作品 1"},
+		{raw: "某系列作品 1.cht", want: "某系列作品 1"},
+		{raw: "某系列作品 1 -@字幕组", want: "某系列作品 1"},
+		{raw: "某电影 2160p", want: "某电影"},
+		{raw: "某电影.1080p.BluRay.x264-GRP", want: "某电影"},
+		{raw: "Inception.2010.1080p.BluRay.x264.mkv", want: "inception"},
+		{raw: "Everything.Everywhere.2022.WEB-DL.H.265.DDP5.1-GRP.mkv", want: "everything everywhere"},
+	}
+	for _, c := range cases {
+		got, _ := CleanVersionTitle(c.raw)
+		if got != c.want {
+			t.Fatalf("CleanVersionTitle(%q) = %q, want %q", c.raw, got, c.want)
+		}
+	}
+}
+
+func TestMediaVersionGroupKeyKeepsNumberedTitlesSeparate(t *testing.T) {
+	// 实测：标题带编号的十部作品曾经全部落到同一个键，被折成一张卡。
+	keys := make(map[string]string, 10)
+	for i := 1; i <= 10; i++ {
+		title := fmt.Sprintf("某系列作品 %d", i)
+		media := model.Media{
+			LibraryID:    "adult-lib",
+			Title:        title,
+			OriginalName: title,
+			Path:         fmt.Sprintf("/media/library/%s/%s.strm", title, title),
+		}
+		key := mediaVersionGroupKey(media)
+		if key == "" {
+			t.Fatalf("group key for %q is empty", title)
+		}
+		if other, ok := keys[key]; ok {
+			t.Fatalf("%q and %q share group key %q", title, other, key)
+		}
+		keys[key] = title
+	}
+}
+
+func TestMediaVersionGroupKeyFoldsSubtitleVariants(t *testing.T) {
+	plain := model.Media{
+		LibraryID:    "adult-lib",
+		Title:        "某系列作品 1",
+		OriginalName: "某系列作品 1",
+		Path:         "/media/library/某系列作品 1/某系列作品 1.strm",
+	}
+	chs := model.Media{
+		LibraryID:    "adult-lib",
+		Title:        "某系列作品 1.chs",
+		OriginalName: "某系列作品 1.chs",
+		Path:         "/media/library/某系列作品 1/某系列作品 1.chs.strm",
+	}
+	if mediaVersionGroupKey(plain) != mediaVersionGroupKey(chs) {
+		t.Fatalf("subtitle variant should fold: %q vs %q", mediaVersionGroupKey(plain), mediaVersionGroupKey(chs))
+	}
+}
+
+func TestMediaVersionGroupKeyFoldsResolutionVariants(t *testing.T) {
+	uhd := model.Media{
+		LibraryID: "movies",
+		Title:     "某电影 2160p",
+		Path:      "/media/movies/某电影.2160p.mkv",
+	}
+	hd := model.Media{
+		LibraryID: "movies",
+		Title:     "某电影 1080p",
+		Path:      "/media/movies/某电影.1080p.mkv",
+	}
+	if mediaVersionGroupKey(uhd) != mediaVersionGroupKey(hd) {
+		t.Fatalf("resolution variant should fold: %q vs %q", mediaVersionGroupKey(uhd), mediaVersionGroupKey(hd))
+	}
+}
+
+func TestGroupMediaVersionsKeepsNumberedTitlesAsSeparateCards(t *testing.T) {
+	rows := make([]model.Media, 0, 10)
+	for i := 1; i <= 10; i++ {
+		title := fmt.Sprintf("某系列作品 %d", i)
+		rows = append(rows, model.Media{
+			Base:         model.Base{ID: fmt.Sprintf("episode-%d", i)},
+			LibraryID:    "adult-lib",
+			Title:        title,
+			OriginalName: title,
+			Path:         fmt.Sprintf("/media/library/%s/%s.strm", title, title),
+		})
+	}
+	grouped := groupMediaVersions(rows)
+	if len(grouped) != 10 {
+		t.Fatalf("grouped len = %d, want 10 distinct cards: %#v", len(grouped), grouped)
+	}
+	for _, item := range grouped {
+		if len(item.Versions) > 1 {
+			t.Fatalf("distinct works were folded into versions: %#v", item.Versions)
+		}
+	}
+}
+
+func TestGroupMediaVersionsFoldsSubtitleAndResolutionVariants(t *testing.T) {
+	rows := []model.Media{
+		{
+			Base:         model.Base{ID: "plain"},
+			LibraryID:    "adult-lib",
+			Title:        "某系列作品 1",
+			OriginalName: "某系列作品 1",
+			Path:         "/media/library/某系列作品 1/某系列作品 1.strm",
+		},
+		{
+			Base:         model.Base{ID: "chs"},
+			LibraryID:    "adult-lib",
+			Title:        "某系列作品 1.chs",
+			OriginalName: "某系列作品 1.chs",
+			Path:         "/media/library/某系列作品 1/某系列作品 1.chs.strm",
+		},
+		{
+			Base:         model.Base{ID: "uhd"},
+			LibraryID:    "adult-lib",
+			Title:        "某系列作品 1 2160p",
+			OriginalName: "某系列作品 1 2160p",
+			Path:         "/media/library/某系列作品 1/某系列作品 1 2160p.strm",
+		},
+	}
+	grouped := groupMediaVersions(rows)
+	if len(grouped) != 1 {
+		t.Fatalf("grouped len = %d, want 1 folded card: %#v", len(grouped), grouped)
+	}
+	if len(grouped[0].Versions) != 3 {
+		t.Fatalf("versions len = %d, want 3", len(grouped[0].Versions))
+	}
+}
+
+func TestMediaVersionMergeKeySeparatesDifferentTitleNumbers(t *testing.T) {
+	// 身份键退化时（清洗规则再把编号吃掉）的兜底：原始标题编号不同就不合并。
+	key := "movie:adult-lib:某系列作品:0"
+	first := model.Media{LibraryID: "adult-lib", Title: "某系列作品", OriginalName: "某系列作品 1"}
+	second := model.Media{LibraryID: "adult-lib", Title: "某系列作品", OriginalName: "某系列作品 2"}
+	if mediaVersionMergeKey(first, key) == mediaVersionMergeKey(second, key) {
+		t.Fatalf("different title numbers must not share a merge key")
+	}
+
+	// 同一部片的字幕变体，编号签名一致，必须仍然合并。
+	plain := model.Media{LibraryID: "adult-lib", Title: "某系列作品 1"}
+	subs := model.Media{LibraryID: "adult-lib", Title: "某系列作品 1.chs"}
+	if mediaVersionMergeKey(plain, key) != mediaVersionMergeKey(subs, key) {
+		t.Fatalf("subtitle variant must keep the same merge key")
+	}
+
+	// 番号身份与标题无关，不能被标题兜底拆开。
+	adult := model.Media{LibraryID: "adult-lib", NSFW: true, Title: "某系列作品 8 下卷", OriginalName: "JDXA-57760"}
+	adultKey := "adult:adult-lib:JDXA-57760"
+	if got := mediaVersionMergeKey(adult, adultKey); got != adultKey {
+		t.Fatalf("adult key changed to %q, want %q", got, adultKey)
+	}
+}
