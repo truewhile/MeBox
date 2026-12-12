@@ -81,17 +81,32 @@ func personImageHandler(svc *service.Container) gin.HandlerFunc {
 		if svc.PersonQuery != nil {
 			raw = svc.PersonQuery.ProfileURL(c.Request.Context(), c.Param("id"))
 		}
-		if raw == "" || svc.ImageProxy == nil {
-			// AbortWithStatus 会立刻写出响应头：<img> 拿到的是干净的 404，
-			// 而不是继续走后面的中间件。
-			c.AbortWithStatus(http.StatusNotFound)
-			return
+		if raw != "" && svc.ImageProxy != nil {
+			if err := svc.ImageProxy.Serve(c.Request.Context(), c.Writer, c.Request, raw); err == nil {
+				return
+			}
+			// 远程地址非法或取不到时继续往下走本地兜底，别直接判死。
 		}
-		if err := svc.ImageProxy.Serve(c.Request.Context(), c.Writer, c.Request, raw); err != nil {
-			// Serve 只有在地址非法时才返回错误（上游失败已由它自己降级成占位图），
-			// 这里统一按「没有这张图」处理。
-			c.AbortWithStatus(http.StatusNotFound)
+		// 本地兜底：MeBox 的人员大多只有名字、没有 profile_url。配置了
+		// media.person_avatar_dir（例如指向另一台 Emby 的 metadata/people）时，
+		// 先按 tmdb id、再按「名字-tmdb-」/裸名字到该目录里找头像；默认不启用，
+		// 不猜任何路径。id 与原名都取自这次已经查出来的 person 行，不再额外查库。
+		avatarDir := ""
+		if svc.Cfg != nil {
+			avatarDir = svc.Cfg.Media.PersonAvatarDir
 		}
+		if avatarDir != "" && svc.PersonQuery != nil {
+			if person, err := svc.PersonQuery.Person(c.Request.Context(), c.Param("id")); err == nil && person != nil {
+				if path := service.PersonLocalImagePath(avatarDir, person.Name, person.TMDBPersonID, person.OriginalName); path != "" {
+					c.Header("Cache-Control", "public, max-age=86400")
+					c.File(path)
+					return
+				}
+			}
+		}
+		// AbortWithStatus 会立刻写出响应头：<img> 拿到的是干净的 404，
+		// 而不是继续走后面的中间件。
+		c.AbortWithStatus(http.StatusNotFound)
 	}
 }
 

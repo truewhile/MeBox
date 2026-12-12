@@ -42,6 +42,9 @@ func newApplication() (*application, error) {
 	if err != nil {
 		return nil, fmt.Errorf("logger init failed: %w", err)
 	}
+	// 服务层有拿不到 *zap.Logger 的包级函数（例如本地头像 id 索引的降级日志），
+	// 它们走 zap.L()；把应用 logger 接到全局，这类诊断日志才不会落进空实现。
+	zap.ReplaceGlobals(logger)
 
 	app := &application{
 		cfg:        cfg,
