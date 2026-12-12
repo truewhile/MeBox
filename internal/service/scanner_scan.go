@@ -222,6 +222,9 @@ func (s *ScannerService) finishLocalLibraryScan(ctx context.Context, lib *model.
 		"error_count": res.ErrorCount,
 		"errors":      res.Errors,
 	})
+	// 路径是本地事实：把被远端季划分写偏的 season_num 回正（例：Season 1 /
+	// S01Exx 的文件里混进 season 3）。放在缓存失效之前，避免前端读到旧的季号。
+	s.reconcileEpisodeSeasons(ctx, lib)
 	s.invalidateMediaCache(ctx)
 
 	// 扫描后增量补采人员：只挑「已匹配、有 tm_db_id、但 media_people 为空」的行，
