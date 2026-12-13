@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -34,6 +35,7 @@ import (
 // strm 全局设置键（存于 Setting 表，strm.* 前缀）。
 const (
 	StrmSettingBaseURL         = "strm.base_url"
+	StrmSettingContentMode     = "strm.content_mode"
 	StrmSettingVideoExt        = "strm.video_ext"
 	StrmSettingMetaExt         = "strm.meta_ext"
 	StrmSettingExcludeName     = "strm.exclude_name"
@@ -59,6 +61,15 @@ const (
 	StrmDefaultExclude  = "sample,trailer,预告"
 )
 
+// STRM 内容模式：决定生成的 .strm 一行 URL 指向哪里。
+const (
+	// StrmContentModeMeboxPlay 指向本服务播放端点 /api/strm/play/...（默认，历史行为）。
+	StrmContentModeMeboxPlay = "mebox_play"
+	// StrmContentModeOpenListDirect 直接指向 OpenList 的 /d 直链，Emby 直接向
+	// OpenList 取流，不经过 MeBox 转发（OpenList 场景推荐）。
+	StrmContentModeOpenListDirect = "openlist_direct"
+)
+
 // StrmSettingDefs 是全局 strm 设置的默认值表，供设置对话框展示。
 var StrmSettingDefs = map[string]struct {
 	Default string
@@ -67,7 +78,8 @@ var StrmSettingDefs = map[string]struct {
 	Choices []string
 	Help    string
 }{
-	StrmSettingBaseURL:            {Default: "", Label: "STRM 链接基础地址", Kind: "text", Help: "生成的 strm 文件指向的播放地址（默认留空自动取服务器公网地址 app.server_url）。例如 http://192.168.1.10:8096"},
+	StrmSettingBaseURL:            {Default: "", Label: "STRM 链接基础地址", Kind: "text", Help: "客户端（Emby/Jellyfin）访问 MeBox 的地址，例如 http://<主机>:8080；留空自动取服务器地址 app.server_url，最后回退本机地址。不要填 OpenList 服务地址（那是内容源，不是 MeBox）"},
+	StrmSettingContentMode:        {Default: StrmContentModeMeboxPlay, Label: "STRM 内容模式", Kind: "choice", Choices: []string{StrmContentModeMeboxPlay, StrmContentModeOpenListDirect}, Help: "mebox_play=指向 MeBox 播放端点（默认，经 MeBox 转发）；openlist_direct=直接指向 OpenList 的 /d 直链（OpenList 场景推荐，Emby 直接连 OpenList 取流）"},
 	StrmSettingVideoExt:           {Default: StrmDefaultVideoExt, Label: "视频扩展名", Kind: "text", Help: "逗号分隔；命中即生成 .strm，其余文件视为元数据"},
 	StrmSettingMetaExt:            {Default: StrmDefaultMetaExt, Label: "元数据扩展名", Kind: "text", Help: "逗号分隔；进入下载/上传队列的文件类型（nfo/图片/字幕）"},
 	StrmSettingExcludeName:        {Default: StrmDefaultExclude, Label: "排除文件名", Kind: "text", Help: "逗号分隔；文件名包含任一关键词即跳过"},
@@ -644,6 +656,15 @@ func (s *StrmService) GetStrmSettings(ctx context.Context) (map[string]string, e
 
 // UpdateStrmSettings 校验并保存全局 strm 设置。
 func (s *StrmService) UpdateStrmSettings(ctx context.Context, values map[string]string) error {
+	// 保存前先校验：mebox_play 模式下 strm.base_url 不能填成 OpenList 服务地址。
+	mode := normalizeStrmContentMode(firstNonEmpty(values[StrmSettingContentMode], s.strmSetting(ctx, StrmSettingContentMode)))
+	if mode == StrmContentModeMeboxPlay {
+		if baseURL, ok := values[StrmSettingBaseURL]; ok {
+			if err := s.validateStrmPlayBaseURL(ctx, baseURL); err != nil {
+				return err
+			}
+		}
+	}
 	for key, value := range values {
 		def, ok := StrmSettingDefs[key]
 		if !ok {
@@ -831,27 +852,147 @@ func (s *StrmService) validateSyncPath(ctx context.Context, p *model.StrmSyncPat
 	if err := ensureLocalDir(p.LocalPath); err != nil {
 		return fmt.Errorf("本地输出目录不可用：%w", err)
 	}
+	// mebox_play 模式下校验基础地址：不能把 OpenList 服务地址当成 MeBox 地址填。
+	if normalizeStrmContentMode(firstNonEmpty(p.ContentMode, s.strmSetting(ctx, StrmSettingContentMode))) == StrmContentModeMeboxPlay {
+		base := firstNonEmpty(p.StrmBaseURL, s.strmSetting(ctx, StrmSettingBaseURL), PublicServerURL(ctx, s.repo, s.cfg), strmDefaultBaseURL(s.cfg))
+		if err := s.validateStrmPlayBaseURL(ctx, base); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// strmDefaultBaseURL 兜底默认：所有地址配置都为空时使用本机监听地址。
+// strmHostPort 归一化地址为 host:port（小写主机、补默认端口）。无法解析返回空串。
+func strmHostPort(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		// 容忍用户只填 host:port（不带 scheme）
+		u, err = url.Parse("http://" + raw)
+		if err != nil || u.Host == "" {
+			return ""
+		}
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		default:
+			port = "80"
+		}
+	}
+	return host + ":" + port
+}
+
+// strmBaseURLConflictsWithOpenList 判断 baseURL 是否与任一 OpenList 账号 server 指向
+// 同一 host:port（说明误把 OpenList 地址填成了 MeBox 地址）。返回冲突的 server。
+func (s *StrmService) strmBaseURLConflictsWithOpenList(ctx context.Context, baseURL string) (string, error) {
+	target := strmHostPort(baseURL)
+	if target == "" {
+		return "", nil
+	}
+	accounts, err := s.repo.StrmAccount.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	for i := range accounts {
+		acct := &accounts[i]
+		if acct.Provider != model.StrmProviderOpenList {
+			continue
+		}
+		raw, err := s.strmAccountConfig(acct)
+		if err != nil {
+			continue
+		}
+		server := strings.TrimSpace(raw["server"])
+		if server == "" {
+			continue
+		}
+		if strmHostPort(server) == target {
+			return server, nil
+		}
+	}
+	return "", nil
+}
+
+// validateStrmPlayBaseURL 校验 mebox_play 模式的基础地址不是 OpenList 服务地址。
+func (s *StrmService) validateStrmPlayBaseURL(ctx context.Context, baseURL string) error {
+	if strings.TrimSpace(baseURL) == "" {
+		return nil
+	}
+	conflict, err := s.strmBaseURLConflictsWithOpenList(ctx, baseURL)
+	if err != nil {
+		return err
+	}
+	if conflict != "" {
+		return fmt.Errorf("该地址是 OpenList 服务地址（%s），请填写客户端可访问的 MeBox 地址（如 http://<主机>:8080）", conflict)
+	}
+	return nil
+}
+
+// strmDefaultBaseURL 兜底默认：所有地址配置都为空时使用本服务自身的访问地址。
+// 生产路径上 PublicServerURL 已经先读取 app.server_url（含 Setting 覆盖），因此这里
+// 的 server_url 分支只是 repo 为 nil（如单测直接调用本函数）时的兜底；随后取本机
+// 主机名 + 监听端口，最后回退回环地址。注意给出的是「访问 MeBox 的地址」，不是内容源地址。
 func strmDefaultBaseURL(cfg *config.Config) string {
+	if cfg != nil {
+		if serverURL := strings.TrimSpace(cfg.App.ServerURL); serverURL != "" {
+			return strings.TrimRight(serverURL, "/")
+		}
+	}
 	port := 8080
 	if cfg != nil && cfg.App.Port > 0 {
 		port = cfg.App.Port
 	}
-	return fmt.Sprintf("http://127.0.0.1:%d", port)
+	host := "127.0.0.1" // 回环兜底；主机名取不到时才用
+	if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+		host = strings.TrimSpace(h)
+	}
+	return fmt.Sprintf("http://%s:%d", host, port)
+}
+
+// normalizeStrmContentMode 归一化内容模式：仅识别 openlist_direct，其余（含空串，
+// 兼容老数据）一律按 mebox_play 处理。
+func normalizeStrmContentMode(value string) string {
+	if strings.ToLower(strings.TrimSpace(value)) == StrmContentModeOpenListDirect {
+		return StrmContentModeOpenListDirect
+	}
+	return StrmContentModeMeboxPlay
 }
 
 // strmEffectiveConfig 合并全局设置与同步目录覆盖，得出生效配置。
 func (s *StrmService) strmEffectiveConfig(ctx context.Context, p *model.StrmSyncPath) (*strmPathConfig, error) {
+	mode := normalizeStrmContentMode(firstNonEmpty(p.ContentMode, s.strmSetting(ctx, StrmSettingContentMode)))
+	if mode == StrmContentModeOpenListDirect && p.Provider != model.StrmProviderOpenList {
+		if s.log != nil {
+			s.log.Warn("strm content mode openlist_direct only applies to openlist sync, falling back to mebox_play",
+				zap.String("provider", p.Provider), zap.String("path_id", p.ID))
+		}
+		mode = StrmContentModeMeboxPlay
+	}
 	cfg := &strmPathConfig{
+		ContentMode: mode,
 		BaseURL:     firstNonEmpty(p.StrmBaseURL, s.strmSetting(ctx, StrmSettingBaseURL), PublicServerURL(ctx, s.repo, s.cfg), strmDefaultBaseURL(s.cfg)),
 		VideoExt:    csvSplit(firstNonEmpty(p.VideoExt, s.strmSetting(ctx, StrmSettingVideoExt), StrmDefaultVideoExt)),
 		MetaExt:     csvSplit(firstNonEmpty(p.MetaExt, s.strmSetting(ctx, StrmSettingMetaExt), StrmDefaultMetaExt)),
 		ExcludeName: csvSplit(firstNonEmpty(p.ExcludeName, s.strmSetting(ctx, StrmSettingExcludeName), StrmDefaultExclude)),
 		MinSize:     p.MinVideoSizeMB * 1 << 20,
 		AddPath:     p.AddPath,
+	}
+	if cfg.ContentMode == StrmContentModeOpenListDirect {
+		server, err := s.strmOpenListServer(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		cfg.OpenListServer = server
 	}
 	if cfg.MinSize <= 0 && p.MinVideoSizeMB <= 0 {
 		m := s.strmIntSetting(ctx, StrmSettingMinVideoSizeMB, 0)
@@ -870,7 +1011,60 @@ func (s *StrmService) strmEffectiveConfig(ctx context.Context, p *model.StrmSync
 	cfg.DeleteDir = p.DeleteDir
 	cfg.KeepExt = p.KeepExt
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	if cfg.ContentMode == StrmContentModeMeboxPlay {
+		s.warnIfStrmBaseURLForeign(cfg.BaseURL)
+	}
 	return cfg, nil
+}
+
+// strmOpenListServer 取同步目录所属 OpenList 账号的 server（形如 http://host:5244），
+// 供 openlist_direct 模式拼接 /d 直链。
+func (s *StrmService) strmOpenListServer(ctx context.Context, p *model.StrmSyncPath) (string, error) {
+	if p.Provider != model.StrmProviderOpenList {
+		return "", nil
+	}
+	acct, err := s.repo.StrmAccount.FindByID(ctx, p.AccountID)
+	if err != nil || acct == nil {
+		return "", errNotFoundOr(err, "网盘账号不存在")
+	}
+	raw, err := s.strmAccountConfig(acct)
+	if err != nil {
+		return "", err
+	}
+	server := strings.TrimSpace(raw["server"])
+	if server == "" {
+		return "", errors.New("OpenList 直链模式需要账号配置 server（OpenList 服务地址）")
+	}
+	return strings.TrimRight(server, "/"), nil
+}
+
+// strmListenPort 返回本服务监听端口（默认 8080）。
+func (s *StrmService) strmListenPort() int {
+	if s != nil && s.cfg != nil && s.cfg.App.Port > 0 {
+		return s.cfg.App.Port
+	}
+	return 8080
+}
+
+// warnIfStrmBaseURLForeign 在 mebox_play 模式下，若 base 带了显式端口且不是本服务
+// 端口，提示可能指向了别的服务（不阻断，只写 warn 日志）。无显式端口（域名反代 /
+// 默认 80、443）不判，避免误报。
+func (s *StrmService) warnIfStrmBaseURLForeign(baseURL string) {
+	if s == nil || s.log == nil || strings.TrimSpace(baseURL) == "" {
+		return
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" {
+		return
+	}
+	port := u.Port()
+	if port == "" {
+		return
+	}
+	if want := s.strmListenPort(); port != strconv.Itoa(want) {
+		s.log.Warn("strm base url may point to another service",
+			zap.String("base_url", baseURL), zap.Int("mebox_port", want))
+	}
 }
 
 func csvSplit(value string) []string {
@@ -1107,6 +1301,10 @@ type strmPathConfig struct {
 	UploadMeta   bool
 	DeleteDir    bool
 	KeepExt      bool
+	// ContentMode 决定生成内容：mebox_play 或 openlist_direct。
+	ContentMode string
+	// OpenListServer 是 openlist_direct 模式使用的 OpenList 服务地址（取自账号 server）。
+	OpenListServer string
 }
 
 // ─── 本地目录浏览（添加同步目录用，兼容 Windows/Linux） ─────────────────────────

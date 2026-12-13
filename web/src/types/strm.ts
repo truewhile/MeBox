@@ -67,6 +67,7 @@ export interface StrmSyncPath {
   exclude_name: string
   min_video_size_mb: number
   add_path: number
+  content_mode: string
   download_meta: boolean
   upload_meta: boolean
   delete_dir: boolean
@@ -96,6 +97,7 @@ export interface StrmSyncPathInput {
   exclude_name?: string
   min_video_size_mb?: number
   add_path?: number
+  content_mode?: string
   download_meta?: boolean
   upload_meta?: boolean
   delete_dir?: boolean
@@ -161,6 +163,7 @@ export interface StrmQueueSnapshot {
 
 export interface StrmSettingsMap {
   'strm.base_url': string
+  'strm.content_mode': string
   'strm.video_ext': string
   'strm.meta_ext': string
   'strm.exclude_name': string

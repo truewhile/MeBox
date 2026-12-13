@@ -239,6 +239,7 @@ type strmSyncPathReq struct {
 	ExcludeName       string `json:"exclude_name"`
 	MinVideoSizeMB    int64  `json:"min_video_size_mb"`
 	AddPath           int    `json:"add_path"`
+	ContentMode       string `json:"content_mode"`
 	DownloadMeta      *bool  `json:"download_meta"`
 	UploadMeta        *bool  `json:"upload_meta"`
 	DeleteDir         *bool  `json:"delete_dir"`
@@ -711,6 +712,7 @@ func strmSyncPathFromReq(req strmSyncPathReq) *model.StrmSyncPath {
 		ExcludeName:       req.ExcludeName,
 		MinVideoSizeMB:    req.MinVideoSizeMB,
 		AddPath:           req.AddPath,
+		ContentMode:       strings.TrimSpace(req.ContentMode),
 		DownloadMeta:      boolValue(req.DownloadMeta, true),
 		UploadMeta:        boolValue(req.UploadMeta, false),
 		DeleteDir:         boolValue(req.DeleteDir, false),

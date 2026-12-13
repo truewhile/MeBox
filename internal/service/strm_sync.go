@@ -1429,6 +1429,14 @@ func (st *strmSyncState) writeVideoStrm(entry cloud.FileEntry, rel, ext, targetR
 
 // strmContent 构建 strm 文件内容（一行指向本服务播放端点的 URL）。
 func (st *strmSyncState) strmContent(entry cloud.FileEntry, rel, ext string) (string, error) {
+	// openlist_direct：直接指向 OpenList 的 /d 直链，Emby 直连 OpenList 取流。
+	if st.cfg.ContentMode == StrmContentModeOpenListDirect && st.p.Provider == model.StrmProviderOpenList {
+		ref := strings.TrimSpace(entry.ID)
+		if ref == "" {
+			return "", errors.New("OpenList 直链模式缺少远端文件路径")
+		}
+		return strmOpenListDirectURL(st.cfg.OpenListServer, ref), nil
+	}
 	q := url.Values{}
 	switch st.p.Provider {
 	case model.StrmProvider115:
@@ -1457,6 +1465,43 @@ func (st *strmSyncState) strmContent(entry cloud.FileEntry, rel, ext string) (st
 		suffix = "?" + encoded
 	}
 	return st.cfg.BaseURL + "/api/strm/play/" + st.p.Provider + "/video" + ext + suffix, nil
+}
+
+// strmOpenListDirectURL 生成 OpenList /d 直链：<server>/d<escaped ref>。
+// 编码口径对齐现场数据（Python urllib.parse.quote(safe='/'）风格：按 UTF-8 字节
+// percent-encode，保留 RFC 3986 unreserved（A-Za-z0-9-._~）与路径分隔符 /，
+// 其余（中文、空格、()[]! 等）一律编码，如「(2024)」→「%282024%29」。
+func strmOpenListDirectURL(server, ref string) string {
+	server = strings.TrimRight(strings.TrimSpace(server), "/")
+	path := strmEscapeOpenListPath(ref)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return server + "/d" + path
+}
+
+// strmEscapeOpenListPath 按 OpenList 直链口径转义远端路径（保留 /）。
+func strmEscapeOpenListPath(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(ref) + len(ref)/4)
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9',
+			c == '-', c == '_', c == '.', c == '~', c == '/':
+			b.WriteByte(c)
+		default:
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0x0f])
+		}
+	}
+	return b.String()
 }
 
 // strmPathParam 按 add_path 模式生成 path 查询参数（1=完整相对路径 2=仅文件名 3=不带）。
