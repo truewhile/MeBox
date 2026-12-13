@@ -35,9 +35,16 @@ func (s *MediaService) DeleteMedia(ctx context.Context, id string, deleteFiles b
 		}
 	}
 
-	err = s.repo.DB.WithContext(ctx).Unscoped().Where("id = ?", id).Delete(&model.Media{}).Error
+	// 删 media 行与删附属行必须共用一个事务：先删 media 再单独删关系时，
+	// 中间任何一步失败都会留下指向不存在媒体的孤儿行（media_people 就是这么
+	// 一批批长出来的）。
+	err = s.repo.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Unscoped().Where("id = ?", id).Delete(&model.Media{}).Error; err != nil {
+			return err
+		}
+		return purgeMediaDependents(ctx, tx, s.log, []string{id})
+	})
 	if err == nil {
-		purgeMediaDependents(ctx, s.repo.DB, s.log, []string{id})
 		s.invalidateMediaCache(ctx)
 	}
 	return err
