@@ -4,6 +4,9 @@ import (
 	"context"
 	"strings"
 
+	"go.uber.org/zap"
+	"gorm.io/gorm"
+
 	"github.com/truewhile/MeBox/internal/model"
 )
 
@@ -100,11 +103,36 @@ func applyReclassifyMatchUpdates(updates map[string]any, match *Match) {
 	updates["scrape_status"] = "matched"
 }
 
+// deleteMediaRowForPath 删除指定路径的 media 行，并在同一事务里清掉附属行。
+//
+// 整理/改名会把旧路径的行整行删掉、再按新路径重新入库，新旧两行的 ID 不同；
+// 只删 media 表会让旧 ID 的演职员、播放历史、收藏全部悬空（这也是媒体库里
+// 「每整理一次就多一批孤儿」的来源之一）。删除失败只记日志：整理本身已经
+// 完成，回退文件操作比留一行陈旧索引代价更大。
 func (o *OrganizerService) deleteMediaRowForPath(ctx context.Context, path string) {
 	if o == nil || o.repo == nil || o.repo.DB == nil {
 		return
 	}
-	_ = o.repo.DB.WithContext(ctx).Unscoped().Where("path = ?", path).Delete(&model.Media{}).Error
+	var ids []string
+	if err := o.repo.DB.WithContext(ctx).Unscoped().Model(&model.Media{}).
+		Where("path = ?", path).Pluck("id", &ids).Error; err != nil {
+		if o.log != nil {
+			o.log.Warn("organize delete media row: load ids failed", zap.String("path", path), zap.Error(err))
+		}
+		return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	err := o.repo.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Unscoped().Where("id IN ?", ids).Delete(&model.Media{}).Error; err != nil {
+			return err
+		}
+		return purgeMediaDependents(ctx, tx, o.log, ids)
+	})
+	if err != nil && o.log != nil {
+		o.log.Warn("organize delete media row failed", zap.String("path", path), zap.Error(err))
+	}
 }
 
 func (o *OrganizerService) mediaPathExists(ctx context.Context, path string) bool {

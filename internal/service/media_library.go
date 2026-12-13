@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 
+	"go.uber.org/zap"
+	"gorm.io/gorm"
+
 	"github.com/truewhile/MeBox/internal/model"
 	"github.com/truewhile/MeBox/internal/repository"
-	"gorm.io/gorm"
 )
 
 type LibraryPreviewItem struct {
@@ -183,7 +185,7 @@ func (s *MediaService) DeleteLibrary(ctx context.Context, id string) error {
 	if lib != nil {
 		if _, ok := ParseCloudLibraryMount(lib.Path); ok {
 			err := s.repo.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-				if err := tx.Unscoped().Where("library_id = ?", id).Delete(&model.Media{}).Error; err != nil {
+				if err := purgeLibraryMediaRows(ctx, tx, s.log, id); err != nil {
 					return err
 				}
 				if err := hardDeleteLibraryRoots(ctx, tx, id); err != nil {
@@ -201,7 +203,7 @@ func (s *MediaService) DeleteLibrary(ctx context.Context, id string) error {
 		// 本地库媒体行统一硬删除（与云库分支一致）：删库即彻底清空该库的
 		// media 行，避免重扫时旧行被 upsert 复活却仍挂在已删库下，导致重建
 		// 同名库后条目始终为 0。只作用于数据库表行，磁盘文件不受影响。
-		if err := tx.Unscoped().Where("library_id = ?", id).Delete(&model.Media{}).Error; err != nil {
+		if err := purgeLibraryMediaRows(ctx, tx, s.log, id); err != nil {
 			return err
 		}
 		if err := hardDeleteLibraryRoots(ctx, tx, id); err != nil {
@@ -213,6 +215,26 @@ func (s *MediaService) DeleteLibrary(ctx context.Context, id string) error {
 		s.invalidateMediaCache(ctx)
 	}
 	return err
+}
+
+// purgeLibraryMediaRows 在一个事务里删掉该库的全部 media 行与它们的附属行。
+//
+// 整库删除是孤儿数据批量产生的最大来源：一个库几万条 media，每条都挂着
+// 若干 media_people / 播放历史行，只删 media 会让这些关系整片悬空。
+func purgeLibraryMediaRows(ctx context.Context, tx *gorm.DB, log *zap.Logger, libraryID string) error {
+	var ids []string
+	if err := tx.WithContext(ctx).Unscoped().Model(&model.Media{}).
+		Where("library_id = ?", libraryID).Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	if err := tx.WithContext(ctx).Unscoped().Where("library_id = ?", libraryID).
+		Delete(&model.Media{}).Error; err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return purgeMediaDependents(ctx, tx, log, ids)
 }
 
 func hardDeleteLibraryRoots(ctx context.Context, tx *gorm.DB, libraryID string) error {

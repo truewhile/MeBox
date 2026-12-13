@@ -124,6 +124,15 @@ func (a *application) start() error {
 		a.logger.Info("impossible skip segments removed", zap.Int("rows", cleaned))
 	}
 
+	// 一次性补扫 media_people 的孤儿关系行：历史版本的删媒体路径没有级联删除
+	// 这张表，每批扫描都会长出一批指向已删媒体的行。级联删除修好后这里兜底，
+	// 幂等（setting 标记）。
+	if cleaned, err := a.services.CleanupOrphanMediaPeople(context.Background()); err != nil {
+		a.logger.Warn("orphan media_people cleanup failed", zap.Error(err))
+	} else if cleaned > 0 {
+		a.logger.Info("removed orphan media_people rows", zap.Int("rows", cleaned))
+	}
+
 	// 一次性把历史刷新令牌绑定到补建的认证会话：老版本网页登录不建会话，
 	// 刷新令牌的 auth_session_id 一直为空，导致无法按会话批量登出 / 审计。
 	// 只补会话行、不删令牌，幂等（setting 标记）。

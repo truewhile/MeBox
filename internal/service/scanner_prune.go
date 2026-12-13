@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/truewhile/MeBox/internal/model"
 )
@@ -125,9 +126,21 @@ const strmRenameTombstoneRetention = 7 * 24 * time.Hour
 // workflow; ordinary missing files retain their metadata for recovery.
 func (s *ScannerService) purgeExpiredSTRMTombstones(ctx context.Context) {
 	cutoff := time.Now().Add(-strmRenameTombstoneRetention)
-	if err := s.repo.DB.WithContext(ctx).Unscoped().
+	var ids []string
+	if err := s.repo.DB.WithContext(ctx).Unscoped().Model(&model.Media{}).
 		Where("deleted_at IS NOT NULL AND deleted_at < ? AND path LIKE ?", cutoff, "%.strm").
-		Delete(&model.Media{}).Error; err != nil && s.log != nil {
+		Pluck("id", &ids).Error; err != nil {
+		if s.log != nil {
+			s.log.Warn("purge expired STRM rename tombstones failed", zap.Error(err))
+		}
+		return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	// 墓碑同样要连带清附属行：只删 media 会让 media_people / 播放历史
+	// 悬空（与 deleteMediaByIDs 的 hard 分支同一条规则）。
+	if _, err := s.deleteMediaByIDs(ctx, ids, true); err != nil && s.log != nil {
 		s.log.Warn("purge expired STRM rename tombstones failed", zap.Error(err))
 	}
 }
@@ -317,18 +330,29 @@ func (s *ScannerService) deleteMediaByIDs(ctx context.Context, ids []string, har
 		if end > len(ids) {
 			end = len(ids)
 		}
-		q := s.repo.DB.WithContext(ctx)
-		if hard {
-			q = q.Unscoped()
+		batchIDs := ids[i:end]
+		var affected int64
+		// 删 media 与删附属行放在同一个事务里：分两个事务执行时，删 media
+		// 成功、删关系失败就会留下孤儿行，只能等下次启动清理再补。
+		err := s.repo.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			q := tx
+			if hard {
+				q = q.Unscoped()
+			}
+			res := q.Where("id IN ?", batchIDs).Delete(&model.Media{})
+			if res.Error != nil {
+				return res.Error
+			}
+			affected = res.RowsAffected
+			if !hard {
+				return nil
+			}
+			return purgeMediaDependents(ctx, tx, s.log, batchIDs)
+		})
+		if err != nil {
+			return removed, err
 		}
-		res := q.Where("id IN ?", ids[i:end]).Delete(&model.Media{})
-		if res.Error != nil {
-			return removed, res.Error
-		}
-		removed += res.RowsAffected
-		if hard {
-			purgeMediaDependents(ctx, s.repo.DB, s.log, ids[i:end])
-		}
+		removed += affected
 	}
 	if removed > 0 {
 		s.invalidateMediaCache(ctx)

@@ -255,7 +255,8 @@ func (o *OrganizerService) replaceVersions(ctx context.Context, src string, exis
 			}
 		}
 		if o.repo != nil && o.repo.DB != nil {
-			_ = o.repo.DB.WithContext(ctx).Unscoped().Where("path = ?", e).Delete(&model.Media{}).Error
+			// 走统一的级联删除：旧版本行被新文件取代后同样必须清掉附属行。
+			o.deleteMediaRowForPath(ctx, e)
 		}
 	}
 	if backup != "" {
