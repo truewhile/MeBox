@@ -26,14 +26,14 @@ import (
 
 const (
 	// guardMovieTMDbID / guardMovieTitle / guardMoviePath 是正常片样本：
-	// 文件名清洗后正好是 TMDb 标题 731。
+	// 文件名清洗后正好是 TMDb 标题「某电影」。
 	guardMovieTMDbID = 731
-	guardMovieTitle  = "731"
-	guardMoviePath   = "/媒体/731 (2025)/731 (2025) - 2160p.mkv"
+	guardMovieTitle  = "某电影"
+	guardMoviePath   = "/media/library/某电影 (2025)/某电影 (2025) - 2160p.mkv"
 
-	// guardAdultPath 是成人库的真实形态：文件名是番号，TMDb 蹭到的条目
+	// guardAdultPath 是成人库的真实形态：文件名是番号（占位），TMDb 蹭到的条目
 	// 标题却是一个字母。
-	guardAdultPath = "/媒体/x/RAS-0391_U3C3.strm"
+	guardAdultPath = "/media/library/某番号.strm"
 )
 
 // newCreditsGuardService 起一个假 TMDb：/movie/731 返回给定标题 + 1 个演员。
@@ -135,7 +135,7 @@ func TestCreditsFilenameGuardSkipsEmptyPath(t *testing.T) {
 }
 
 // TestCreditsFilenameGuardIgnoresPollutedMediaTitle 覆盖「title 被污染但文件名
-// 正确」：库里 media.title 已被上次错匹配改成「A」，文件名仍是 731 (2025)…
+// 正确」：库里 media.title 已被上次错匹配改成「A」，文件名仍是「某电影 (2025)」…
 // 判定只看文件名，所以照样写入。
 func TestCreditsFilenameGuardIgnoresPollutedMediaTitle(t *testing.T) {
 	svc, db := newCreditsGuardService(t, guardMovieTitle, nil)
@@ -163,7 +163,7 @@ func TestCreditsFilenameGuardIgnoresPollutedMediaTitle(t *testing.T) {
 }
 
 // TestCreditsFilenameGuardPrefersFilenameOverMediaTitle 覆盖反例：库里
-// media.title 是「731」（看着对），但文件名是番号 RAS-0391… → 跳过。
+// media.title 是「某电影」（看着对），但文件名是番号（占位）→ 跳过。
 // 只有这一条能证明判定以文件名为准、不是拿 media.title 自证。
 func TestCreditsFilenameGuardPrefersFilenameOverMediaTitle(t *testing.T) {
 	svc, db := newCreditsGuardService(t, guardMovieTitle, nil)
