@@ -43,6 +43,13 @@ type TMDbDetails struct {
 	Countries []string `json:"countries"`
 	Genres    []string `json:"genres"`
 
+	// Title / OriginalName 来自同一次 /movie/{id} 或 /tv/{id} 响应（movie 用
+	// title / original_title，tv 用 name / original_name），不额外发请求。
+	// 演职员采集用它们和文件名比对，判断这次 tm_db_id 的匹配是否可信——
+	// media.title / year 可能已被上一次错匹配改写，不能拿来自证。
+	Title        string `json:"-"`
+	OriginalName string `json:"-"`
+
 	// Credits 是 append_to_response=credits,aggregate_credits 带回的演职员表。
 	// movie 走 credits，tv 优先用 aggregate_credits（角色/职务在 roles[]/jobs[]
 	// 里）；两者都为空时为 nil。

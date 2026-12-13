@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"go.uber.org/zap"
@@ -75,8 +76,13 @@ var tmdbMainCrewJobSet = map[string]struct{}{
 // 采集必须走该集的 credits；整剧级媒体（EpisodeNum == 0）才用 aggregate_credits。
 // 这不是性能取舍而是数据正确性：整剧汇总写进单集，一集能落上千行，Emby 的
 // 剧集详情页会显示整部剧的演员表。
+//
+// MediaPath 是 media.path 原文（文件名），用来在写库前做可信判定：media.title /
+// year 可能已被上一次错匹配改写，文件名才是入库时的真值。为空表示调用方拿不到
+// 文件名，此时宁缺不错——直接跳过采集，不写也不 prune。
 type PersonCreditsTarget struct {
 	MediaID    string
+	MediaPath  string
 	TMDbID     int
 	MediaType  string
 	SeasonNum  int
@@ -85,13 +91,9 @@ type PersonCreditsTarget struct {
 
 // SyncMediaCredits 拉取一条媒体的演职员并写入人员与关系行。
 //
-// 数据来源是 GetDetails 的 append_to_response=credits,aggregate_credits，
-// 和刮削元数据共用一次请求。mediaID 是 MeBox 自己的媒体主键（含虚拟 Emby id，
-// 所以是字符串）；tmdbID + mediaType 决定请求哪个端点。返回的 error 只代表
-// 网络/数据库失败，空 credits 属于正常情况（新片、纪录片），不报错。
-//
-// 这条签名不知道季集号，等价于「整剧 / 电影」。手里有 media 行的调用方应该用
-// SyncCredits + PersonCreditsTarget，否则单集会退化成整剧演职员。
+// Deprecated: 这条签名拿不到 media.path，无法做写库前的文件名校验（见
+// PersonCreditsTarget.MediaPath），调用即跳过。手里有 media 行的一律用
+// SyncCredits + PersonCreditsTarget。
 func (s *PersonSyncService) SyncMediaCredits(ctx context.Context, mediaID string, tmdbID int, mediaType string) (PersonSyncResult, error) {
 	return s.SyncCredits(ctx, PersonCreditsTarget{MediaID: mediaID, TMDbID: tmdbID, MediaType: mediaType})
 }
@@ -112,6 +114,14 @@ func (s *PersonSyncService) SyncCredits(ctx context.Context, target PersonCredit
 	mediaID := strings.TrimSpace(target.MediaID)
 	mediaType := strings.ToLower(strings.TrimSpace(target.MediaType))
 	if mediaID == "" || target.TMDbID <= 0 {
+		return res, nil
+	}
+	// 没有文件名就没有可信判定依据：宁可不写，也不能把错匹配的演职员灌进库里。
+	// 不 prune —— 「这次判不了」不等于「旧数据该清」。
+	if strings.TrimSpace(target.MediaPath) == "" {
+		s.log.Debug("credits skipped: empty media path",
+			zap.String("media_id", mediaID),
+			zap.Int("tmdb_id", target.TMDbID))
 		return res, nil
 	}
 	// 没配 key 是正常部署状态：静默跳过，不向上层抛错。
@@ -158,10 +168,48 @@ func (s *PersonSyncService) fetchCredits(ctx context.Context, target PersonCredi
 	if err != nil {
 		return nil, fmt.Errorf("fetch tmdb details %d: %w", target.TMDbID, err)
 	}
-	if details == nil || details.Credits == nil || details.Credits.Empty() {
+	if details == nil {
+		return nil, nil
+	}
+	if details.Credits == nil || details.Credits.Empty() {
+		return nil, nil
+	}
+	// 写库前用文件名做可信判定：media.title / year 可能已被上次错匹配改写
+	// （拿它们做依据等于自证），文件名是入库时的真值。
+	if !s.creditsFilenameTrusted(target, details) {
 		return nil, nil
 	}
 	return details.Credits, nil
+}
+
+// creditsFilenameTrusted 用媒体文件名判定这次 TMDb 详情是否可信。
+//
+// query 取 CleanQuery(文件名)：目录名、发布组标签、分辨率、年份都被剥掉，
+// 剩下的是片名主体；再和 TMDb 本次详情里的 title / original_title 做
+// automaticMetadataTitleTrusted 比对（该函数已有完整的归一化与 token 覆盖规则，
+// 不在这里重复实现）。对不上就跳过写入——成人库/错匹配样本里 media.title 已被
+// 改写成别的片子，只有文件名还能当真值用。
+func (s *PersonSyncService) creditsFilenameTrusted(target PersonCreditsTarget, detail *TMDbDetails) bool {
+	query, _ := CleanQuery(filepath.Base(strings.TrimSpace(target.MediaPath)))
+	if query == "" {
+		s.log.Debug("credits skipped: empty filename query",
+			zap.String("media_id", target.MediaID),
+			zap.String("media_path", target.MediaPath))
+		return false
+	}
+	if automaticMetadataTitleTrusted(query, &Match{
+		Title:        detail.Title,
+		OriginalName: detail.OriginalName,
+	}) {
+		return true
+	}
+	s.log.Warn("credits skipped: filename does not match tmdb title",
+		zap.String("media_id", target.MediaID),
+		zap.Int("tmdb_id", target.TMDbID),
+		zap.String("filename_query", query),
+		zap.String("tmdb_title", detail.Title),
+		zap.String("tmdb_original_title", detail.OriginalName))
+	return false
 }
 
 // fetchEpisodeCredits 拉单集演职员；拿不到返回 nil 并记 debug 日志。

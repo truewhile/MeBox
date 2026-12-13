@@ -36,6 +36,7 @@ func (o *OrganizerService) persistOrganizedSourceMetadata(ctx context.Context, p
 	if media.TMDbID > 0 && o.scraper != nil {
 		o.scraper.scheduleMediaCreditsSyncIfMissing(ctx, PersonCreditsTarget{
 			MediaID:    media.ID,
+			MediaPath:  media.Path,
 			TMDbID:     media.TMDbID,
 			MediaType:  personCreditsMediaType(media.SeasonNum, media.EpisodeNum, ""),
 			SeasonNum:  media.SeasonNum,

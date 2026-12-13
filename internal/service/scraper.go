@@ -237,6 +237,7 @@ func (s *ScraperService) applyProviderMatchWithOptions(ctx context.Context, m *m
 	if match.TMDbID > 0 {
 		s.scheduleMediaCreditsSync(ctx, PersonCreditsTarget{
 			MediaID:    m.ID,
+			MediaPath:  m.Path,
 			TMDbID:     match.TMDbID,
 			MediaType:  personCreditsMediaType(m.SeasonNum, m.EpisodeNum, s.determineMediaTypeForMedia(lib, m, match)),
 			SeasonNum:  m.SeasonNum,
