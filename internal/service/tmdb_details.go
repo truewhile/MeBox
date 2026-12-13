@@ -43,6 +43,8 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 	}
 	type movieResult struct {
 		OriginalLanguage    string `json:"original_language"`
+		Title               string `json:"title"`
+		OriginalTitle       string `json:"original_title"`
 		ProductionCountries []struct {
 			Iso3166_1 string `json:"iso_3166_1"`
 		} `json:"production_countries"`
@@ -54,6 +56,8 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 		AggregateCredits TMDbCredits `json:"aggregate_credits"`
 	}
 	type tvResult struct {
+		Name            string   `json:"name"`
+		OriginalName    string   `json:"original_name"`
 		OriginCountry   []string `json:"origin_country"`
 		SpokenLanguages []struct {
 			Iso639_1 string `json:"iso_639_1"`
@@ -64,10 +68,12 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 	}
 
 	var (
-		languages []string
-		countries []string
-		genres    []string
-		credits   *TMDbCredits
+		languages    []string
+		countries    []string
+		genres       []string
+		credits      *TMDbCredits
+		title        string
+		originalName string
 	)
 
 	if mediaType == "tv" {
@@ -86,6 +92,8 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 			genres = append(genres, g.Name)
 		}
 		credits = preferAggregateCredits(r.Credits, r.AggregateCredits)
+		title = strings.TrimSpace(r.Name)
+		originalName = strings.TrimSpace(r.OriginalName)
 	} else {
 		var r movieResult
 		if err := t.getJSON(ctx, u, &r); err != nil {
@@ -108,6 +116,8 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 			genres = append(genres, g.Name)
 		}
 		credits = preferAggregateCredits(r.Credits, r.AggregateCredits)
+		title = strings.TrimSpace(r.Title)
+		originalName = strings.TrimSpace(r.OriginalTitle)
 	}
 
 	// Deduplicate
@@ -124,10 +134,12 @@ func (t *TMDbProvider) GetDetails(ctx context.Context, tmdbID int, mediaType str
 	)
 
 	return &TMDbDetails{
-		Languages: languages,
-		Countries: countries,
-		Genres:    genres,
-		Credits:   credits,
+		Languages:    languages,
+		Countries:    countries,
+		Genres:       genres,
+		Credits:      credits,
+		Title:        title,
+		OriginalName: originalName,
 	}, nil
 }
 

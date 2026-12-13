@@ -265,8 +265,11 @@ func (s *ScraperService) mediaIDByPath(ctx context.Context, path string) string 
 }
 
 // mediaPeopleBackfillRow 是补采扫描需要的字段，避免把整行 Media 拉出来。
+//
+// Path 参与演职员采集的文件名可信判定，必须一起取出来。
 type mediaPeopleBackfillRow struct {
 	ID         string
+	Path       string
 	TMDbID     int `gorm:"column:tm_db_id"`
 	SeasonNum  int
 	EpisodeNum int
@@ -297,7 +300,7 @@ func (s *ScraperService) BackfillMediaPeople(ctx context.Context, limit, concurr
 	// 索引探测该媒体的关系行，再按 persons 主键 JOIN，不对 persons / media_people
 	// 做全表扫描；写成 `person_id IN (SELECT ...)` 会让 SQLite 走逐行子查询。
 	err := s.repo.DB.WithContext(ctx).Model(&model.Media{}).
-		Select("id, tm_db_id, season_num, episode_num").
+		Select("id, path, tm_db_id, season_num, episode_num").
 		Where("scrape_status = ? AND tm_db_id > 0", "matched").
 		Where(`NOT EXISTS (
 			SELECT 1 FROM media_people AS mp
@@ -328,6 +331,7 @@ func (s *ScraperService) BackfillMediaPeople(ctx context.Context, limit, concurr
 			mediaType := personCreditsMediaType(row.SeasonNum, row.EpisodeNum, "")
 			res, syncErr := s.persons.SyncCredits(ctx, PersonCreditsTarget{
 				MediaID:    row.ID,
+				MediaPath:  row.Path,
 				TMDbID:     row.TMDbID,
 				MediaType:  mediaType,
 				SeasonNum:  row.SeasonNum,
@@ -402,6 +406,7 @@ func (s *ScraperService) RefreshMediaPeople(ctx context.Context, mediaID string)
 	mediaType := personCreditsMediaType(media.SeasonNum, media.EpisodeNum, "")
 	res, enriched, err := s.syncMediaCredits(ctx, PersonCreditsTarget{
 		MediaID:    media.ID,
+		MediaPath:  media.Path,
 		TMDbID:     media.TMDbID,
 		MediaType:  mediaType,
 		SeasonNum:  media.SeasonNum,
@@ -430,7 +435,7 @@ func (o *OrganizerService) schedulePersonSyncForReclassifiedPath(ctx context.Con
 	}
 	var row mediaPeopleBackfillRow
 	err := o.repo.DB.WithContext(ctx).Model(&model.Media{}).
-		Select("id, tm_db_id, season_num, episode_num").
+		Select("id, path, tm_db_id, season_num, episode_num").
 		Where("path = ?", path).
 		Take(&row).Error
 	if err != nil || row.TMDbID <= 0 {
@@ -438,6 +443,7 @@ func (o *OrganizerService) schedulePersonSyncForReclassifiedPath(ctx context.Con
 	}
 	o.scraper.scheduleMediaCreditsSyncIfMissing(ctx, PersonCreditsTarget{
 		MediaID:    row.ID,
+		MediaPath:  row.Path,
 		TMDbID:     row.TMDbID,
 		MediaType:  personCreditsMediaType(row.SeasonNum, row.EpisodeNum, ""),
 		SeasonNum:  row.SeasonNum,

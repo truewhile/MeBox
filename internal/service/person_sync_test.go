@@ -57,6 +57,24 @@ func countRows(t *testing.T, db *gorm.DB, m any) int64 {
 	return n
 }
 
+// testCreditsTitle / testCreditsPath 是这组用例共用的「假 TMDb 标题 + 能对上的
+// 文件名」。演职员写库前会用 CleanQuery(文件名) 和 TMDb title 做可信比对，
+// 文件名对不上就整条跳过，所以老用例必须给一条能对上的路径，否则什么都写不进。
+const (
+	testCreditsTitle = "测试片"
+	testCreditsPath  = "/media/movies/测试片.2024.mkv"
+)
+
+// syncTestCredits 走带文件名的采集入口（不再用 deprecated 的 SyncMediaCredits）。
+func syncTestCredits(ctx context.Context, svc *PersonSyncService, mediaID string, tmdbID int, mediaType string) (PersonSyncResult, error) {
+	return svc.SyncCredits(ctx, PersonCreditsTarget{
+		MediaID:   mediaID,
+		MediaPath: testCreditsPath,
+		TMDbID:    tmdbID,
+		MediaType: mediaType,
+	})
+}
+
 // requireAppendToResponse 断言详情请求带上了人员采集需要的三个 append 项。
 func requireAppendToResponse(t *testing.T, r *http.Request) {
 	t.Helper()
@@ -73,6 +91,7 @@ func TestPersonSyncCreditsPersistsPeopleAndRelations(t *testing.T) {
 	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
 		requireAppendToResponse(t, r)
 		writeJSON(w, map[string]any{
+			"title":  testCreditsTitle,
 			"genres": []map[string]any{{"name": "剧情"}},
 			"credits": map[string]any{
 				"cast": []map[string]any{
@@ -92,7 +111,7 @@ func TestPersonSyncCreditsPersistsPeopleAndRelations(t *testing.T) {
 	})
 	svc, db := newPersonSyncTestService(t, mux)
 
-	res, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie")
+	res, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie")
 	if err != nil {
 		t.Fatalf("sync credits: %v", err)
 	}
@@ -154,6 +173,7 @@ func TestPersonSyncCreditsIsIdempotentAndRefreshesRole(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
+			"title": testCreditsTitle,
 			"credits": map[string]any{
 				"cast": []map[string]any{
 					{"id": 101, "name": "演员甲", "character": character.Load().(string), "order": 0},
@@ -167,7 +187,7 @@ func TestPersonSyncCreditsIsIdempotentAndRefreshesRole(t *testing.T) {
 	svc, db := newPersonSyncTestService(t, mux)
 
 	for i := 0; i < 3; i++ {
-		if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+		if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 			t.Fatalf("sync #%d: %v", i+1, err)
 		}
 	}
@@ -180,7 +200,7 @@ func TestPersonSyncCreditsIsIdempotentAndRefreshesRole(t *testing.T) {
 
 	// TMDb 修了角色名，重抓应就地更新而不是新增一行。
 	character.Store("改后的主角")
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatal(err)
 	}
 	if got := countRows(t, db, &model.MediaPerson{}); got != 2 {
@@ -204,18 +224,18 @@ func TestPersonSyncPrunesStaleRelations(t *testing.T) {
 		for _, id := range crewIDs.Load().([]int) {
 			crew = append(crew, map[string]any{"id": id, "name": "主创", "job": "Producer", "department": "Production"})
 		}
-		writeJSON(w, map[string]any{"credits": map[string]any{"cast": []map[string]any{}, "crew": crew}})
+		writeJSON(w, map[string]any{"title": testCreditsTitle, "credits": map[string]any{"cast": []map[string]any{}, "crew": crew}})
 	})
 	svc, db := newPersonSyncTestService(t, mux)
 
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatal(err)
 	}
 	if got := countRows(t, db, &model.MediaPerson{}); got != 2 {
 		t.Fatalf("media_people = %d, want 2", got)
 	}
 	crewIDs.Store([]int{201})
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatal(err)
 	}
 	if got := countRows(t, db, &model.MediaPerson{}); got != 1 {
@@ -229,6 +249,7 @@ func TestPersonSyncEnrichDetailsKeepsExistingValues(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
+			"title": testCreditsTitle,
 			"credits": map[string]any{
 				"cast": []map[string]any{{"id": 101, "name": "演员甲", "character": "主角", "profile_path": "/a.jpg"}},
 				"crew": []map[string]any{},
@@ -249,7 +270,7 @@ func TestPersonSyncEnrichDetailsKeepsExistingValues(t *testing.T) {
 	})
 	svc, db := newPersonSyncTestService(t, mux)
 
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatal(err)
 	}
 	person, err := svc.EnrichPerson(context.Background(), 101)
@@ -285,6 +306,7 @@ func TestPersonSyncTVUsesAggregateCredits(t *testing.T) {
 	mux.HandleFunc("/tv/22", func(w http.ResponseWriter, r *http.Request) {
 		requireAppendToResponse(t, r)
 		writeJSON(w, map[string]any{
+			"name": testCreditsTitle,
 			"credits": map[string]any{
 				"cast": []map[string]any{{"id": 501, "name": "单季演员", "character": "单季角色"}},
 				"crew": []map[string]any{},
@@ -304,7 +326,7 @@ func TestPersonSyncTVUsesAggregateCredits(t *testing.T) {
 	})
 	svc, db := newPersonSyncTestService(t, mux)
 
-	res, err := svc.SyncMediaCredits(context.Background(), "m-2", 22, "tv")
+	res, err := syncTestCredits(context.Background(), svc, "m-2", 22, "tv")
 	if err != nil {
 		t.Fatalf("sync tv credits: %v", err)
 	}
@@ -334,13 +356,14 @@ func TestPersonSyncEmptyCreditsDoesNotFail(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/tv/22", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
+			"name":              testCreditsTitle,
 			"credits":           map[string]any{"cast": []map[string]any{}, "crew": []map[string]any{}},
 			"aggregate_credits": map[string]any{"cast": []map[string]any{}, "crew": []map[string]any{}},
 		})
 	})
 	svc, db := newPersonSyncTestService(t, mux)
 
-	res, err := svc.SyncMediaCredits(context.Background(), "m-2", 22, "tv")
+	res, err := syncTestCredits(context.Background(), svc, "m-2", 22, "tv")
 	if err != nil {
 		t.Fatalf("empty credits must not error: %v", err)
 	}
@@ -362,6 +385,7 @@ func TestPersonSyncAdoptsLocalPersonByName(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
+			"title": testCreditsTitle,
 			"credits": map[string]any{
 				"cast": []map[string]any{
 					{"id": 101, "name": "姜武", "character": "Wang Yongzhang", "profile_path": "/jw.jpg",
@@ -384,11 +408,11 @@ func TestPersonSyncAdoptsLocalPersonByName(t *testing.T) {
 		t.Fatalf("seed local person: %v", err)
 	}
 
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatalf("sync credits: %v", err)
 	}
 	// 重抓一次仍然一行：收养本身必须幂等。
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatalf("sync credits #2: %v", err)
 	}
 
@@ -430,6 +454,7 @@ func TestPersonSyncSameNameDifferentTMDBIDInsertsNew(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
+			"title": testCreditsTitle,
 			"credits": map[string]any{
 				"cast": []map[string]any{{"id": 101, "name": "张伟", "character": "主角", "order": 0}},
 				"crew": []map[string]any{},
@@ -444,7 +469,7 @@ func TestPersonSyncSameNameDifferentTMDBIDInsertsNew(t *testing.T) {
 		t.Fatalf("seed other person: %v", err)
 	}
 
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatalf("sync credits: %v", err)
 	}
 
@@ -475,6 +500,7 @@ func TestPersonSyncRoleKeepsCJK(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
+			"title": testCreditsTitle,
 			"credits": map[string]any{
 				"cast": []map[string]any{
 					{"id": 101, "name": "姜武", "character": character.Load().(string), "order": 0},
@@ -485,7 +511,7 @@ func TestPersonSyncRoleKeepsCJK(t *testing.T) {
 	})
 	svc, db := newPersonSyncTestService(t, mux)
 
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatalf("sync credits: %v", err)
 	}
 	loadRole := func() string {
@@ -502,7 +528,7 @@ func TestPersonSyncRoleKeepsCJK(t *testing.T) {
 
 	// TMDb 重抓给英文角色名：中文不能被覆盖。
 	character.Store("Wang Yongzhang")
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatalf("sync credits #2: %v", err)
 	}
 	if got := loadRole(); got != "王永章" {
@@ -514,7 +540,7 @@ func TestPersonSyncRoleKeepsCJK(t *testing.T) {
 
 	// 换成中文新值仍然要刷新，否则 TMDb 修了角色名也同步不进来。
 	character.Store("王永章（少年）")
-	if _, err := svc.SyncMediaCredits(context.Background(), "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(context.Background(), svc, "m-1", 11, "movie"); err != nil {
 		t.Fatalf("sync credits #3: %v", err)
 	}
 	if got := loadRole(); got != "王永章（少年）" {
@@ -553,6 +579,7 @@ func TestPruneMediaPeopleKeepsLocalRows(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/movie/11", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
+			"title": testCreditsTitle,
 			"credits": map[string]any{
 				"cast": []map[string]any{
 					{"id": tmdbID.Load(), "name": "TMDb 演员", "character": "TMDb 角色", "order": 0},
@@ -564,14 +591,14 @@ func TestPruneMediaPeopleKeepsLocalRows(t *testing.T) {
 	svc, db := newPersonSyncTestService(t, mux)
 	ctx := context.Background()
 
-	if _, err := svc.SyncMediaCredits(ctx, "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(ctx, svc, "m-1", 11, "movie"); err != nil {
 		t.Fatalf("sync #1: %v", err)
 	}
 	local := seedLocalCastRelation(t, svc, "m-1", "NFO 演员", "本地角色")
 
 	// TMDb 第二次给了另一个译名（不同 tmdb id）：旧 tmdb 关系应被清理。
 	tmdbID.Store(102)
-	if _, err := svc.SyncMediaCredits(ctx, "m-1", 11, "movie"); err != nil {
+	if _, err := syncTestCredits(ctx, svc, "m-1", 11, "movie"); err != nil {
 		t.Fatalf("sync #2: %v", err)
 	}
 
@@ -627,6 +654,7 @@ func TestEpisodeCreditsSkipsWhenEpisodeHasNone(t *testing.T) {
 
 	res, err := svc.SyncCredits(context.Background(), PersonCreditsTarget{
 		MediaID:    "ep-7",
+		MediaPath:  "/media/tv/测试剧/Season 1/测试剧.S01E07.mkv",
 		TMDbID:     22,
 		MediaType:  "tv",
 		SeasonNum:  1,
@@ -689,6 +717,7 @@ func TestEpisodeCreditsUsesEpisodeCast(t *testing.T) {
 
 	res, err := svc.SyncCredits(context.Background(), PersonCreditsTarget{
 		MediaID:    "ep-3",
+		MediaPath:  "/media/tv/测试剧/Season 2/测试剧.S02E03.mkv",
 		TMDbID:     22,
 		MediaType:  "tv",
 		SeasonNum:  2,
@@ -740,6 +769,7 @@ func TestEpisodeCreditsWholeSeriesMediaUsesAggregate(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/tv/22", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
+			"name": testCreditsTitle,
 			"aggregate_credits": map[string]any{
 				"cast": []map[string]any{{"id": 301, "name": "整剧演员", "order": 1,
 					"roles": []map[string]any{{"character": "整剧角色"}}}},
@@ -755,6 +785,7 @@ func TestEpisodeCreditsWholeSeriesMediaUsesAggregate(t *testing.T) {
 
 	res, err := svc.SyncCredits(context.Background(), PersonCreditsTarget{
 		MediaID:    "series-22",
+		MediaPath:  "/media/tv/测试片/Season 1/测试片.S01E01.mkv",
 		TMDbID:     22,
 		MediaType:  "tv",
 		SeasonNum:  1,
