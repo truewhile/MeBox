@@ -1016,8 +1016,8 @@ func TestMediaVersionMergeKeySeparatesDifferentTitleNumbers(t *testing.T) {
 	}
 
 	// 番号身份与标题无关，不能被标题兜底拆开。
-	adult := model.Media{LibraryID: "adult-lib", NSFW: true, Title: "某系列作品 8 下卷", OriginalName: "JDXA-57760"}
-	adultKey := "adult:adult-lib:JDXA-57760"
+	adult := model.Media{LibraryID: "adult-lib", NSFW: true, Title: "某系列作品 8 下卷", OriginalName: "DEMO00000"}
+	adultKey := "adult:adult-lib:DEMO00000"
 	if got := mediaVersionMergeKey(adult, adultKey); got != adultKey {
 		t.Fatalf("adult key changed to %q, want %q", got, adultKey)
 	}
