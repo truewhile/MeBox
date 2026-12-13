@@ -122,6 +122,7 @@ func (r *StrmSyncPathRepository) Update(ctx context.Context, p *model.StrmSyncPa
 			"exclude_name":        p.ExcludeName,
 			"min_video_size_mb":   p.MinVideoSizeMB,
 			"add_path":            p.AddPath,
+			"content_mode":        p.ContentMode,
 			"download_meta":       p.DownloadMeta,
 			"upload_meta":         p.UploadMeta,
 			"delete_dir":          p.DeleteDir,
