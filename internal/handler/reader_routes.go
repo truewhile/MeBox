@@ -1125,7 +1125,8 @@ const readerAudioLockWait = 500 * time.Millisecond
 //  2. 带 Range 的冷缓存 → 区间直通（serveReaderAudioRange）：客户端要哪一段就
 //     从上游边下边发哪一段，同时补全分片。**播放器嗅探完容器一定会带 Range 重开
 //     一次**（media3 的固有行为），所以这条才是真正的起播路径。旧实现要求整章
-//     下完才能按区间下发，每章起播都要等 1–4MB 跨境回源，实测 1.5–35 秒；
+//     下完才能按区间下发，每章起播都要等跨境回源。B 站这类只认有界 Range 的
+//     CDN 走分块路径，但同样边下边发（见 streamBoundedReaderAudio）；
 //  3. 冷启动整段请求 → 边下边发给客户端，同时落盘（streamReaderAudioInto）：
 //     播放器嗅探容器的那次 200 请求，几百毫秒就能出声，落盘照旧；
 //  4. 已有 .part 分片的整段请求 → 走整段下载：分片意味着上次已经下到一半，
@@ -1227,8 +1228,8 @@ func handleCachedReaderAudio(
 // handleBlockRangeReaderAudio 有界 Range 分块路径：按块回源，再本地下发。
 //
 // 适用 CDN 只放行「带明确结束偏移」的 Range（不带 Range → 567，bytes=N- → 403，
-// bytes=0-1023 → 206）。冷启动整段 GET 首块即外发；带 Range / 已有 .part 先拉齐
-// 再 ServeContent。种子 host 与探测学习表命中时走这里。
+// bytes=0-1023 → 206）。冷启动整段 GET、带 Range、已有分片，都是首块到达即外发，
+// 不再等整章下完。种子 host 与探测学习表命中时走这里。
 func handleBlockRangeReaderAudio(
 	c *gin.Context,
 	svc *service.Container,
@@ -1261,15 +1262,37 @@ func serveBlockRangeReaderAudioLocked(
 		return
 	}
 
-	rangeHeader := strings.TrimSpace(c.GetHeader("Range"))
-	canStream := c.Request.Method == http.MethodGet &&
-		rangeHeader == "" &&
-		!svc.Reader.HasPartialRemoteAudio(bookID, rawURL)
-	if canStream {
-		streamBlockRangeReaderAudio(c, svc, book, bookID, rawURL, headers)
-		return
+	// App 起播带 Range。冷缓存和已有分片都边下边发；解析不了的 Range（多区间、
+	// 后缀区间）仍先下完整章，交给 ServeContent。
+	if c.Request.Method == http.MethodGet {
+		rangeHeader := strings.TrimSpace(c.GetHeader("Range"))
+		if rangeHeader == "" && !svc.Reader.HasPartialRemoteAudio(bookID, rawURL) {
+			streamBlockRangeReaderAudio(c, svc, book, bookID, rawURL, headers)
+			return
+		}
+		if rangeHeader == "" {
+			streamBoundedReaderAudio(c, svc, book, bookID, rawURL, headers, "")
+			return
+		}
+		if _, _, ok := parseReaderAudioRange(rangeHeader); ok {
+			streamBoundedReaderAudio(c, svc, book, bookID, rawURL, headers, rangeHeader)
+			return
+		}
 	}
+	serveBlockRangeAfterFullDownload(c, svc, book, bookID, rawURL, headers)
+}
 
+// serveBlockRangeAfterFullDownload 先把整章按有界分块下完，再按客户端 Range 下发。
+//
+// 只留给解析不了的 Range 和非 GET。普通起播不走这里：整章几十 MB 时，下完才
+// 响应会让播放器干等几十秒。
+func serveBlockRangeAfterFullDownload(
+	c *gin.Context,
+	svc *service.Container,
+	book *model.ReaderBook,
+	bookID, rawURL string,
+	headers map[string]string,
+) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), readerBlockRangeAudioTimeout)
 	defer cancel()
 	cachePath, err := svc.Reader.DownloadRemoteAudioBlocks(
@@ -1340,6 +1363,376 @@ func streamBlockRangeReaderAudio(
 		return
 	}
 	panic(http.ErrAbortHandler)
+}
+
+// streamBoundedReaderAudio 有界分块的区间直通：客户端要的字节到一块就发一块。
+//
+// rangeHeader 为空表示「整段重开，但磁盘上已有分片」：先把分片吐出，再从断点续。
+// 播放器带 Range 时按 206 回它要的那一段，而不是等整章落盘。只有从 0 连续增长的
+// 字节才写入分片；拖到空洞后面只透传，避免把分片写成缺一块的文件。
+func streamBoundedReaderAudio(
+	c *gin.Context,
+	svc *service.Container,
+	book *model.ReaderBook,
+	bookID, rawURL string,
+	headers map[string]string,
+	rangeHeader string,
+) {
+	start := int64(0)
+	end := int64(-1)
+	if rangeHeader != "" {
+		parsedStart, parsedEnd, ok := parseReaderAudioRange(rangeHeader)
+		if !ok {
+			serveBlockRangeAfterFullDownload(c, svc, book, bookID, rawURL, headers)
+			return
+		}
+		start, end = parsedStart, parsedEnd
+	}
+
+	var partFile *os.File
+	partLen := int64(0)
+	if f, size, ok := svc.Reader.PartialRemoteAudio(bookID, rawURL); ok {
+		partFile = f
+		partLen = size
+	}
+	defer func() {
+		if partFile != nil {
+			_ = partFile.Close()
+		}
+	}()
+
+	// 分片是 [0, partLen)。请求起点落在分片里或正好接在后面，才能接着往下写。
+	fetchFrom := start
+	persist := start == 0
+	if partLen > 0 && start <= partLen {
+		fetchFrom = partLen
+		persist = true
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), readerBlockRangeAudioTimeout)
+	defer cancel()
+	fetch := readerMediaBlockFetcher(ctx, svc, book, bookID, rawURL, headers)
+
+	// 要的区间已经全在分片里时，仍需向上游要一次总长才能写 206。用 1 字节探测。
+	fullyLocal := partLen > start && end >= 0 && end < partLen
+	var pendingBody io.ReadCloser
+	var pendingStart, pendingEnd int64
+	var total int64
+	var upstreamType string
+	if fullyLocal {
+		resp, err := fetch(0, 0)
+		if err != nil || resp == nil {
+			finishBoundedAudioError(c, svc, bookID, false, err)
+			return
+		}
+		upstreamType = resp.Header.Get("Content-Type")
+		_, _, total, err = boundedContentRange(resp, 0)
+		drainReaderMediaBody(resp)
+		if err != nil || total <= 0 {
+			finishBoundedAudioError(c, svc, bookID, false, err)
+			return
+		}
+	} else {
+		resp, abs, chunkEnd, tot, err := fetchBoundedAudioChunk(fetch, fetchFrom)
+		if err != nil {
+			finishBoundedAudioError(c, svc, bookID, false, err)
+			return
+		}
+		pendingBody = resp.Body
+		pendingStart, pendingEnd, total = abs, chunkEnd, tot
+		upstreamType = resp.Header.Get("Content-Type")
+	}
+	if pendingBody != nil {
+		defer func() {
+			if pendingBody != nil {
+				drainReaderMediaBody(&http.Response{Body: pendingBody})
+			}
+		}()
+	}
+	if total <= 0 || start >= total {
+		if total > 0 && start >= total {
+			c.Header("Content-Range", fmt.Sprintf("bytes */%d", total))
+			c.Status(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		finishBoundedAudioError(c, svc, bookID, false, fmt.Errorf("音源长度无效"))
+		return
+	}
+
+	serveEnd := end
+	if serveEnd < 0 || serveEnd >= total {
+		serveEnd = total - 1
+	}
+	wantLen := serveEnd - start + 1
+	if partLen > total {
+		partLen = total
+	}
+
+	contentType := readerAudioContentType(rawURL)
+	if ct := strings.TrimSpace(upstreamType); ct != "" {
+		contentType = ct
+	}
+	writer := c.Writer
+	writer.Header().Set("Content-Type", contentType)
+	writer.Header().Set("Accept-Ranges", "bytes")
+	writer.Header().Set("Cache-Control", "private, max-age=604800")
+	if rangeHeader == "" {
+		writer.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+		writer.WriteHeader(http.StatusOK)
+	} else {
+		writer.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, serveEnd, total))
+		writer.Header().Set("Content-Length", strconv.FormatInt(wantLen, 10))
+		writer.WriteHeader(http.StatusPartialContent)
+	}
+	writer.Flush()
+
+	clientLeft := wantLen
+	writeClient := func(p []byte, abs int64) error {
+		if clientLeft <= 0 || len(p) == 0 {
+			return nil
+		}
+		from := abs
+		to := abs + int64(len(p)) - 1
+		if to < start || from > serveEnd {
+			return nil
+		}
+		lo := int64(0)
+		if start > from {
+			lo = start - from
+		}
+		hi := int64(len(p))
+		if serveEnd < to {
+			hi = serveEnd - from + 1
+		}
+		if hi-lo > clientLeft {
+			hi = lo + clientLeft
+		}
+		if lo >= hi {
+			return nil
+		}
+		n, err := writer.Write(p[lo:hi])
+		clientLeft -= int64(n)
+		if err != nil {
+			return err
+		}
+		if int64(n) != hi-lo {
+			return io.ErrShortWrite
+		}
+		writer.Flush()
+		return nil
+	}
+	abort := func(err error) {
+		cancel()
+		if pendingBody != nil {
+			_ = pendingBody.Close()
+			pendingBody = nil
+		}
+		if svc.Log != nil && err != nil {
+			svc.Log.Warn("reader 有界分块直通失败", zap.String("book", bookID), zap.Error(err))
+		}
+		panic(http.ErrAbortHandler)
+	}
+
+	if partFile != nil && partLen > start && clientLeft > 0 {
+		buf := make([]byte, 32<<10)
+		off := start
+		remain := partLen - start
+		if remain > clientLeft {
+			remain = clientLeft
+		}
+		for remain > 0 {
+			chunk := buf
+			if int64(len(chunk)) > remain {
+				chunk = chunk[:remain]
+			}
+			nr, readErr := partFile.ReadAt(chunk, off)
+			if nr > 0 {
+				if werr := writeClient(chunk[:nr], off); werr != nil {
+					abort(werr)
+				}
+				off += int64(nr)
+				remain -= int64(nr)
+			}
+			if readErr != nil && remain > 0 {
+				abort(readErr)
+			}
+			if nr == 0 && readErr == nil {
+				abort(io.ErrUnexpectedEOF)
+			}
+		}
+	}
+	if partFile != nil {
+		_ = partFile.Close()
+		partFile = nil
+	}
+	if clientLeft <= 0 {
+		return
+	}
+
+	var partWriter *os.File
+	if persist {
+		f, size, err := svc.Reader.AppendRemoteAudioPartial(bookID, rawURL)
+		if err == nil {
+			if size == partLen {
+				partWriter = f
+			} else {
+				_ = f.Close()
+			}
+		}
+	}
+	defer func() {
+		if partWriter != nil {
+			_ = partWriter.Close()
+		}
+	}()
+
+	pump := func(body io.Reader, abs, n int64) error {
+		before := partLen
+		buf := make([]byte, 32<<10)
+		var got int64
+		for got < n {
+			toRead := n - got
+			if toRead > int64(len(buf)) {
+				toRead = int64(len(buf))
+			}
+			nr, readErr := body.Read(buf[:toRead])
+			if nr > 0 {
+				piece := buf[:nr]
+				if partWriter != nil && abs == before {
+					if _, werr := partWriter.Write(piece); werr != nil {
+						_ = partWriter.Truncate(before + got)
+						return werr
+					}
+				}
+				if werr := writeClient(piece, abs+got); werr != nil {
+					if partWriter != nil && abs == before {
+						_ = partWriter.Truncate(before)
+					}
+					return werr
+				}
+				got += int64(nr)
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				if partWriter != nil && abs == before {
+					_ = partWriter.Truncate(before)
+				}
+				return readErr
+			}
+		}
+		if got != n {
+			if partWriter != nil && abs == before {
+				_ = partWriter.Truncate(before)
+			}
+			return fmt.Errorf("音频分块不完整（从 %d 只拿到 %d/%d 字节）", abs, got, n)
+		}
+		if partWriter != nil && abs == before {
+			partLen = before + n
+			if partLen == total {
+				if err := partWriter.Close(); err != nil {
+					partWriter = nil
+					return err
+				}
+				partWriter = nil
+				svc.Reader.PromoteRemoteAudioPartial(bookID, rawURL, total)
+			}
+		}
+		return nil
+	}
+
+	cursor := fetchFrom
+	if pendingBody != nil {
+		err := pump(pendingBody, pendingStart, pendingEnd-pendingStart+1)
+		drainReaderMediaBody(&http.Response{Body: pendingBody})
+		pendingBody = nil
+		if err != nil {
+			abort(err)
+		}
+		cursor = pendingEnd + 1
+	}
+	for clientLeft > 0 && cursor < total {
+		resp, abs, chunkEnd, _, err := fetchBoundedAudioChunk(fetch, cursor)
+		if err != nil {
+			abort(err)
+		}
+		err = pump(resp.Body, abs, chunkEnd-abs+1)
+		drainReaderMediaBody(resp)
+		if err != nil {
+			abort(err)
+		}
+		cursor = chunkEnd + 1
+	}
+	if clientLeft > 0 {
+		abort(fmt.Errorf("音频区间不完整，还差 %d 字节", clientLeft))
+	}
+}
+
+// fetchBoundedAudioChunk 取一块有明确结束偏移的上游字节，并读出总长度。
+func fetchBoundedAudioChunk(fetch reader.AudioBlockFetcher, start int64) (resp *http.Response, abs, chunkEnd, total int64, err error) {
+	end := start + int64(reader.AudioBoundedRangeChunk) - 1
+	if end < start {
+		end = start
+	}
+	resp, err = fetch(start, end)
+	if err != nil || resp == nil {
+		if err == nil {
+			err = fmt.Errorf("音源响应为空")
+		}
+		return nil, 0, 0, 0, err
+	}
+	abs, chunkEnd, total, err = boundedContentRange(resp, start)
+	if err != nil {
+		drainReaderMediaBody(resp)
+		return nil, 0, 0, 0, err
+	}
+	return resp, abs, chunkEnd, total, nil
+}
+
+// boundedContentRange 从 206 响应里取出这一块的起止和对象总长。
+func boundedContentRange(resp *http.Response, wantStart int64) (abs, chunkEnd, total int64, err error) {
+	if resp == nil {
+		return 0, 0, 0, fmt.Errorf("音源响应为空")
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		return 0, 0, 0, fmt.Errorf("音源返回 %d", resp.StatusCode)
+	}
+	start, objectTotal, ok := reader.ParseContentRange(resp.Header.Get("Content-Range"))
+	if !ok || objectTotal <= 0 || start != wantStart {
+		return 0, 0, 0, fmt.Errorf("音源分块区间不可用（%q）", resp.Header.Get("Content-Range"))
+	}
+	header := resp.Header.Get("Content-Range")
+	span := header
+	if i := strings.Index(span, " "); i >= 0 {
+		span = span[i+1:]
+	}
+	if i := strings.IndexByte(span, '/'); i >= 0 {
+		span = span[:i]
+	}
+	dash := strings.IndexByte(span, '-')
+	if dash <= 0 {
+		return 0, 0, 0, fmt.Errorf("音源分块区间不可用（%q）", header)
+	}
+	chunkEnd, convErr := strconv.ParseInt(strings.TrimSpace(span[dash+1:]), 10, 64)
+	if convErr != nil || chunkEnd < start || chunkEnd >= objectTotal {
+		return 0, 0, 0, fmt.Errorf("音源分块区间不可用（%q）", header)
+	}
+	return start, chunkEnd, objectTotal, nil
+}
+
+// finishBoundedAudioError 响应头还没写出时，把分块失败变成 502。
+func finishBoundedAudioError(c *gin.Context, svc *service.Container, bookID string, started bool, err error) {
+	if err == nil {
+		err = fmt.Errorf("音源响应为空")
+	}
+	if svc != nil && svc.Log != nil {
+		svc.Log.Warn("reader 有界分块直通失败", zap.String("book", bookID), zap.Error(err))
+	}
+	if started {
+		panic(http.ErrAbortHandler)
+	}
+	c.String(http.StatusBadGateway, "音频拉取失败: %s", err.Error())
 }
 
 // readerBlockRangeAudioTimeout 单章有界分块下载时限。

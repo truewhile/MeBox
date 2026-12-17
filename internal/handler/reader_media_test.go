@@ -177,6 +177,139 @@ func TestReaderAudioLearnsBoundedRangeFrom567(t *testing.T) {
 	}
 }
 
+// TestReaderAudioBoundedRangeStreamsBeforeFullDownload App 起播带 Range: bytes=0-。
+// 有界分块不能等整章下完再响应，否则 B 站一集要几十秒才出声。
+func TestReaderAudioBoundedRangeStreamsBeforeFullDownload(t *testing.T) {
+	reader.ClearBoundedRangeHostLearning()
+	t.Cleanup(reader.ClearBoundedRangeHostLearning)
+
+	const total = 64 << 10
+	payload := bytes.Repeat([]byte("m4a!"), total/4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	var ranges []string
+	var rangeMu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rh := r.Header.Get("Range")
+		rangeMu.Lock()
+		ranges = append(ranges, rh)
+		first := len(ranges) == 1
+		rangeMu.Unlock()
+		// 开放区间（bytes=N-）和无 Range 都拒绝，只有带结束偏移的才给字节。
+		if rh == "" || strings.HasSuffix(rh, "-") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		var start, end int64
+		if _, err := fmt.Sscanf(rh, "bytes=%d-%d", &start, &end); err != nil || start < 0 || end < start || start >= total {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if end >= total {
+			end = total - 1
+		}
+		w.Header().Set("Content-Type", "audio/mp4")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.WriteHeader(http.StatusPartialContent)
+		chunk := payload[start : end+1]
+		sent := 0
+		stalled := false
+		for sent < len(chunk) {
+			step := 4096
+			if sent+step > len(chunk) {
+				step = len(chunk) - sent
+			}
+			if _, err := w.Write(chunk[sent : sent+step]); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			sent += step
+			if first && !stalled && sent >= 4096 {
+				stalled = true
+				<-release
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	svc, _, book := prepareMediaTicketBookWithUpstream(t, upstream.URL)
+	mediaURL := upstream.URL + "/track.m4a"
+	reader.RememberBoundedRangeHost(mediaURL)
+	signed := svc.Reader.ProxyURL(book.ID, mediaURL)
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/api/reader/media", readerMediaProxyHandler(svc))
+	proxy := httptest.NewServer(router)
+	defer proxy.Close()
+
+	req, err := http.NewRequest(http.MethodGet, proxy.URL+signed, nil)
+	if err != nil {
+		t.Fatalf("构造请求失败: %v", err)
+	}
+	req.Header.Set("Range", "bytes=0-")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求媒体代理失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("带 Range 应返回 206，实际 %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Range"); got != fmt.Sprintf("bytes 0-%d/%d", total-1, total) {
+		t.Fatalf("Content-Range = %q", got)
+	}
+
+	first := make([]byte, 4)
+	readDone := make(chan error, 1)
+	go func() {
+		_, readErr := io.ReadFull(resp.Body, first)
+		readDone <- readErr
+	}()
+	select {
+	case readErr := <-readDone:
+		if readErr != nil {
+			t.Fatalf("读取首批字节失败: %v", readErr)
+		}
+	case <-time.After(5 * time.Second):
+		unblock()
+		t.Fatal("有界分块在上游卡住时没有把已到的字节发给播放器")
+	}
+	if string(first) != "m4a!" {
+		t.Fatalf("首批字节 = %q", first)
+	}
+
+	unblock()
+	rest, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		t.Fatalf("读取剩余字节失败: %v", readErr)
+	}
+	if totalGot := 4 + len(rest); totalGot != total {
+		t.Fatalf("交付字节 = %d，期望 %d", totalGot, total)
+	}
+	rangeMu.Lock()
+	gotRanges := append([]string(nil), ranges...)
+	rangeMu.Unlock()
+	if len(gotRanges) == 0 {
+		t.Fatal("应当向上游发出有界 Range")
+	}
+	for _, rh := range gotRanges {
+		if rh == "" || strings.HasSuffix(rh, "-") {
+			t.Fatalf("有界分块向上游发出了开放区间: %q", rh)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !svc.Reader.HasCachedRemoteAudio(book.ID, mediaURL) {
+		if time.Now().After(deadline) {
+			t.Fatal("直通完成后应命中缓存")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestReaderAudioCacheResumesTruncatedUpstream 上游中途 RST 后用 Range 续传：
 // 播放器最终拿到的仍是完整的一章，而不是从头重下。
 func TestReaderAudioCacheResumesTruncatedUpstream(t *testing.T) {
