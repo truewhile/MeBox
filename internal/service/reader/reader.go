@@ -1771,7 +1771,9 @@ func (s *ReaderService) getTocFrom(ctx context.Context, src *model.ReaderBookSou
 
 // maxTocPages 目录翻页上限。书源的 nextTocUrl 规则可能给出自引用或极长的链路
 // （legado 靠协程取消兜底），这里用硬上限 + 已访问集合双重保护。
-const maxTocPages = 50
+// 有声书/长书源每页常只有 30 章，50 页会在 1500 章处截断；环路由 visited 集合拦截，
+// 上限只作极端链路的安全阀，放宽到 500 页（30 章/页约 15000 章）。
+const maxTocPages = 500
 
 // fetchTocPage 抓一页目录，返回该页章节、书源声明的后续页地址、声明的书籍类型。
 // 对应 legado BookChapterList.analyzeChapterList（含 nextTocUrl 处理）。

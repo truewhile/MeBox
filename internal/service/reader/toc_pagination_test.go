@@ -119,6 +119,54 @@ list
 	}
 }
 
+// TestGetTocLongCatalogBeyond1500Chapters 长书目录必须能翻过 50 页（1500 章）。
+// 有声书源每页 pageSize=30，maxTocPages 若停在 50 会把长专辑截断在 1500 章。
+func TestGetTocLongCatalogBeyond1500Chapters(t *testing.T) {
+	const pageSize = 30
+	const totalPages = 60 // 1800 章
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pg := 1
+		_, _ = fmt.Sscanf(r.URL.Query().Get("page"), "%d", &pg)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"sections":%d,"list":[`, pageSize*totalPages)
+		for i := range pageSize {
+			n := (pg-1)*pageSize + i + 1
+			if i > 0 {
+				_, _ = fmt.Fprint(w, ",")
+			}
+			_, _ = fmt.Fprintf(w, `{"name":"第%d集","url":"/c/%d"}`, n, n)
+		}
+		_, _ = fmt.Fprint(w, "]}")
+	}))
+	defer srv.Close()
+
+	nextTocURL := `<js>var m=baseUrl.match(/[?&]page=(\d+)/);var p=+m[1];return p<` + fmt.Sprint(totalPages) + ` ? baseUrl.replace('page='+p,'page='+(p+1)) : ''</js>`
+	header := ""
+	src := &model.ReaderBookSource{Name: "长目录测试源", SourceURL: srv.URL}
+	bs := &BookSource{
+		BookSourceURL: srv.URL,
+		Header:        &header,
+		RuleToc: &TocRule{
+			ChapterList: strPtr("$.list[*]"),
+			ChapterName: strPtr("$.name"),
+			ChapterURL:  strPtr("$.url"),
+			NextTocURL:  strPtr(nextTocURL),
+		},
+	}
+
+	svc, _ := newLoginTestService(t)
+	chapters, _, err := svc.getTocFrom(t.Context(), src, bs, srv.URL+"/book/1", srv.URL+"/toc?page=1", nil)
+	if err != nil {
+		t.Fatalf("取目录失败: %v", err)
+	}
+	if len(chapters) != pageSize*totalPages {
+		t.Fatalf("章节数 = %d，期望 %d（目录翻页在上限处被截断）", len(chapters), pageSize*totalPages)
+	}
+	if chapters[len(chapters)-1].Title != "第1800集" {
+		t.Errorf("末章 = %q，期望 第1800集", chapters[len(chapters)-1].Title)
+	}
+}
+
 // TestGetTocNextTocUrlSelfReferenceStops nextTocUrl 指回当前页时必须停下，
 // 不能靠「规则永远给下一页」把自己转死。
 func TestGetTocNextTocUrlSelfReferenceStops(t *testing.T) {
