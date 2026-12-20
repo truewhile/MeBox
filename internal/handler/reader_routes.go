@@ -2160,7 +2160,7 @@ func readerMediaBlockFetcher(
 	bookID, rawURL string,
 	headers map[string]string,
 ) reader.AudioBlockFetcher {
-	return func(start, end int64) (*http.Response, error) {
+	base := func(start, end int64) (*http.Response, error) {
 		rangeHeader := fmt.Sprintf("bytes=%d-%d", start, end)
 		out, fetchErr := fetchReaderMediaResilient(ctx, svc, book, rawURL, rangeHeader, headers, false)
 		if fetchErr != nil {
@@ -2174,6 +2174,8 @@ func readerMediaBlockFetcher(
 		}
 		return out.resp, nil
 	}
+	// 后台并发预取后续分块：串行一块一块取在跨境链路上吃不满带宽。
+	return reader.PrefetchAudioBlocks(base, reader.AudioBoundedRangeChunk, reader.AudioBlockPrefetchConcurrency)
 }
 
 // escalateToBlockRangeAudio 在尚未写客户端响应时，用有界小块探测确认后切分块路径。

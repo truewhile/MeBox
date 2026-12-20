@@ -50,7 +50,10 @@ type ReaderService struct {
 	// 调用方的 io.Copy 却只是正常返回 —— 表现为静默截断（播放器拿到半首歌）
 	// 或 502。见 helper.NewMediaHTTPClient 的说明。
 	mediaHTTP *http.Client
-	crypto    *helper.SecretCipher
+	// mediaChunkHTTP 用于按有界 Range 分块拉取的媒体（B 站 CDN）：保留 keep-alive，
+	// 避免每 1MiB 分块都重做一次 TCP+TLS 握手与慢启动。见 helper.NewMediaChunkHTTPClient。
+	mediaChunkHTTP *http.Client
+	crypto         *helper.SecretCipher
 
 	// browserMu / browserPending 保护「待用户完成的页面」表
 	// （java.startBrowser / startBrowserAwait，见 browser_panel.go）。
@@ -95,6 +98,7 @@ func NewReaderService(cfg *config.Config, log *zap.Logger, repos *repository.Con
 		repo:               repos.Reader,
 		http:               client,
 		mediaHTTP:          helper.NewMediaHTTPClient(true),
+		mediaChunkHTTP:     helper.NewMediaChunkHTTPClient(true),
 		crypto:             helper.NewSecretCipher(firstNonEmpty(cfg.Secrets.EncryptionKey, cfg.Secrets.JWTSecret)),
 		limiter:            newSourceRateLimiter(),
 		coverDecodeOrigins: map[string]bool{},
@@ -107,6 +111,15 @@ func (s *ReaderService) mediaClient() *http.Client {
 		return s.mediaHTTP
 	}
 	return s.http
+}
+
+// mediaChunkClient 返回有界 Range 分块拉取用的客户端（保留 keep-alive）。
+// 未注入时退回 mediaClient，测试里只构造了 http 字段也能工作。
+func (s *ReaderService) mediaChunkClient() *http.Client {
+	if s != nil && s.mediaChunkHTTP != nil {
+		return s.mediaChunkHTTP
+	}
+	return s.mediaClient()
 }
 
 // markSourceCoverDecode 记录某书源是否声明了 coverDecodeJs（导入/更新书源时调用）。
@@ -2176,7 +2189,13 @@ func (s *ReaderService) FetchMediaWithOptions(ctx context.Context, book *model.R
 		}
 		// 媒体用无整体超时的 client：4MB 音频在跨境链路上常超过 30 秒，
 		// 用带整体超时的 client 会在读完 body 前被掐断（静默截断）。
-		resp, err := s.mediaClient().Do(httpReq)
+		// 只认有界 Range 的 CDN 按 1MiB 分块连续取：这类地址改用保留 keep-alive 的
+		// client，否则每块都要重新握手 + 慢启动。
+		client := s.mediaClient()
+		if HostNeedsBoundedRange(rawURL) {
+			client = s.mediaChunkClient()
+		}
+		resp, err := client.Do(httpReq)
 		if err != nil {
 			lastErr = err
 			continue

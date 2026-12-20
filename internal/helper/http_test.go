@@ -3,7 +3,11 @@ package helper
 import (
 	"bytes"
 	"compress/gzip"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -82,4 +86,71 @@ func TestDecompressBody(t *testing.T) {
 			t.Fatalf("nil resp 应原样返回，实际 %q", got)
 		}
 	})
+}
+
+// TestMediaChunkHTTPClientKeepsConnectionsAlive 分块媒体客户端必须复用连接。
+//
+// 背景：B 站 CDN 只认有界 Range，一章拆成十几个 1MiB 分块顺序取。
+// NewMediaHTTPClient 为规避腾讯边缘 keep-alive RST 关了连接复用，直接用在
+// 分块链路上会让每块都重做 TCP+TLS 握手并从初始拥塞窗口慢启动，跨境高 RTT
+// 下带宽吃不满。分块客户端保留 HTTP/1.1 + 无整体超时，但必须 keep-alive。
+func TestMediaChunkHTTPClientKeepsConnectionsAlive(t *testing.T) {
+	client := NewMediaChunkHTTPClient(false)
+	if client.Timeout != 0 {
+		t.Fatalf("分块媒体 client 的整体 Timeout = %v，必须为 0", client.Timeout)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport 类型 = %T", client.Transport)
+	}
+	if tr.DisableKeepAlives {
+		t.Fatal("分块媒体 client 必须启用 keep-alive")
+	}
+	if tr.ForceAttemptHTTP2 || len(tr.TLSNextProto) != 0 {
+		t.Fatal("分块媒体 client 必须关闭 HTTP/2")
+	}
+
+	if conns := rangeRequestConnections(t, client, 3); conns != 1 {
+		t.Fatalf("3 次分块请求建了 %d 条连接，期望复用同一条（1）", conns)
+	}
+	// 旧的媒体客户端保持「不复用连接」：腾讯 CDN 边缘同连接取第二个大对象会 RST。
+	if conns := rangeRequestConnections(t, NewMediaHTTPClient(false), 3); conns != 3 {
+		t.Fatalf("旧媒体客户端 3 次请求建了 %d 条连接，期望 3（保持不变）", conns)
+	}
+}
+
+func rangeRequestConnections(t *testing.T, client *http.Client, n int) int32 {
+	t.Helper()
+	var conns int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mp4")
+		w.Header().Set("Content-Range", "bytes 0-3/16")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("abcd"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			atomic.AddInt32(&conns, 1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	for range n {
+		req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatalf("构造请求失败: %v", err)
+		}
+		req.Header.Set("Range", "bytes=0-3")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("请求失败: %v", err)
+		}
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Fatalf("读响应失败: %v", err)
+		}
+		if err := resp.Body.Close(); err != nil {
+			t.Fatalf("关闭响应失败: %v", err)
+		}
+	}
+	return atomic.LoadInt32(&conns)
 }

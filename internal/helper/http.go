@@ -116,6 +116,24 @@ func NewSiteHTTPClient(timeoutSeconds int, useProxy bool) *http.Client {
 // HTTP/1.1（wget、curl --http1.1）从头到尾都完整。因此媒体通路固定走 h1.1：
 // 音视频本来就没有「多路复用省请求」的收益，反而是流控 bug 的受害者。
 func NewMediaHTTPClient(useProxy bool) *http.Client {
+	// 不复用连接：实测腾讯 CDN 的边缘在「同一条 keep-alive 连接上连续取多个
+	// 大对象」时会直接 RST 第二个请求的响应体（容器内 wget/curl 每次新建连接
+	// 就完全正常）。音视频请求本来就稀疏，为省一次 TLS 握手去冒截断风险不划算。
+	return newMediaHTTPClient(useProxy, true)
+}
+
+// NewMediaChunkHTTPClient 面向按有界 Range 分块的 CDN（B 站 upos 镜像族）。
+//
+// 与 NewMediaHTTPClient 的唯一区别是保留 keep-alive。只认有界 Range 的 CDN
+// 要把一章拆成十几个 1MiB 分块顺序取，每块都新建连接意味着每块都重做
+// DNS+TCP+TLS 握手并从初始拥塞窗口慢启动，跨境高 RTT 下吞吐会被压到几百 KB/s；
+// 复用连接后握手与慢启动只付一次。B 站 CDN 是标准 HTTP/1.1 分块响应，不存在
+// 腾讯边缘那个同连接 RST 问题，所以只在分块下载链路启用。
+func NewMediaChunkHTTPClient(useProxy bool) *http.Client {
+	return newMediaHTTPClient(useProxy, false)
+}
+
+func newMediaHTTPClient(useProxy, disableKeepAlives bool) *http.Client {
 	tr := newSiteTransport(useProxy)
 	// 等响应头最多 90 秒：跨境 CDN 首包偶发要几十秒，但绝不能无上限挂着。
 	tr.ResponseHeaderTimeout = 90 * time.Second
@@ -125,10 +143,7 @@ func NewMediaHTTPClient(useProxy bool) *http.Client {
 	// 关闭 HTTP/2：见上面的流控说明。
 	tr.ForceAttemptHTTP2 = false
 	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-	// 不复用连接：实测腾讯 CDN 的边缘在「同一条 keep-alive 连接上连续取多个
-	// 大对象」时会直接 RST 第二个请求的响应体（容器内 wget/curl 每次新建连接
-	// 就完全正常）。音视频请求本来就稀疏，为省一次 TLS 握手去冒截断风险不划算。
-	tr.DisableKeepAlives = true
+	tr.DisableKeepAlives = disableKeepAlives
 	return &http.Client{Transport: tr}
 }
 
