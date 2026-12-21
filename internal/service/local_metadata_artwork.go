@@ -8,9 +8,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 func metadataFromArtwork(mediaPath, showBaseDir, libraryRoot string) *LocalMetadata {
@@ -96,14 +98,25 @@ func localPosterGenericCandidates() []string {
 	return []string{"poster", "folder", "cover", "movie", "show"}
 }
 
-// localPosterLooseCandidates 返回兜底候选：弱同名（cover/base/thumb）与 thumb。
-// 它们容易和剧照/横图混淆，所以排在通用海报之后。
+// localPosterLooseCandidates 返回弱同名兜底候选：<stem>-cover / .cover / <stem>。
+// 这些名字有可能是真海报，调用方用 explicitPosterImage 判定（横竖都认）。
 func localPosterLooseCandidates(mediaPath string) []string {
 	b := newPosterCandidateBuilder(16)
 	for _, base := range mediaSidecarBaseVariants(mediaPath) {
 		b.add(base + "-cover")
 		b.add(base + ".cover")
 		b.add(base)
+	}
+	return b.names
+}
+
+// localPosterThumbCandidates 返回「天生横图」的剧照名：<stem>-thumb / .thumb / thumb。
+// 这类名字几乎一定是横版剧照，必须走 likelyPosterImage（Height>=Width）过滤，
+// 否则会顶替同目录里真正的竖版 poster.jpg；只有确实找不到竖版图时，调用方才
+// 拿它们做横版兜底，避免目录里本来就没有竖版图的场景退化成空海报。
+func localPosterThumbCandidates(mediaPath string) []string {
+	b := newPosterCandidateBuilder(8)
+	for _, base := range mediaSidecarBaseVariants(mediaPath) {
 		b.add(base + "-thumb")
 		b.add(base + ".thumb")
 	}
@@ -115,7 +128,8 @@ func localPosterLooseCandidates(mediaPath string) []string {
 func localPosterCandidates(mediaPath string) []string {
 	out := localPosterPrimaryCandidates(mediaPath)
 	out = append(out, localPosterGenericCandidates()...)
-	return append(out, localPosterLooseCandidates(mediaPath)...)
+	out = append(out, localPosterLooseCandidates(mediaPath)...)
+	return append(out, localPosterThumbCandidates(mediaPath)...)
 }
 
 func localBackdropCandidates(mediaPath string) []string {
@@ -258,21 +272,36 @@ func firstLocalPoster(mediaPath, showBaseDir string) string {
 			return localPoster
 		}
 	}
-	// 2) 目录级通用海报（poster.jpg 之类）只能靠猜。媒体目录若平铺了多部片子，
-	//    用它会让每个条目显示同一张图（下载站平铺目录的常见情况），所以只在
-	//    单文件目录放行；剧根目录是剧级海报的正常位置，不受此限制。
+	// 2) 目录级通用海报（poster.jpg 之类）只能靠猜。媒体目录若平铺了多部**不同
+	//    作品**，用它会让每个条目显示同一张图（下载站平铺目录的常见情况），所以
+	//    只在单一作品目录放行；剧根目录是剧级海报的正常位置，不受此限制。
+	//    同一部片的多个清晰度/容器版本（xxx - 2160p.strm、xxx - 4k.strm）算一部，
+	//    不能因为文件数 >1 就跳过自己的 poster.jpg。
 	for _, dir := range dirs {
-		if dir == mediaDir && countMediaFilesInDir(mediaDir) > 1 {
+		if dir == mediaDir && countMediaWorksInDir(mediaDir) > 1 {
 			continue
 		}
 		if localPoster := firstExistingPosterImage(dir, false, localPosterGenericCandidates()...); localPoster != "" {
 			return localPoster
 		}
 	}
-	// 3) 弱同名与 thumb 兜底（容易和剧照混淆，最后才用）。
+	// 3) 弱同名兜底：cover / <stem> 可能真是海报，横竖都认。
 	loose := localPosterLooseCandidates(mediaPath)
 	for _, dir := range dirs {
 		if localPoster := firstExistingPosterImage(dir, true, loose...); localPoster != "" {
+			return localPoster
+		}
+	}
+	// 4) thumb 类天生横图：先只认竖版，避免横版剧照顶替竖版海报。
+	thumbs := localPosterThumbCandidates(mediaPath)
+	for _, dir := range dirs {
+		if localPoster := firstExistingPosterImage(dir, false, thumbs...); localPoster != "" {
+			return localPoster
+		}
+	}
+	// 5) 目录里确实没有竖版图时，才退回横版 thumb（宁可横图，也别给空海报）。
+	for _, dir := range dirs {
+		if localPoster := firstExistingPosterImage(dir, true, thumbs...); localPoster != "" {
 			return localPoster
 		}
 	}
@@ -327,32 +356,56 @@ func looseArtworkFallbackAllowed(dir, libraryRoot string) bool {
 	return countMediaFilesInDir(dir) <= 1
 }
 
-// countMediaFilesInDir counts the video files directly inside dir, stopping once
-// more than one is found. It walks the real directory rather than reusing the
-// loose-image glob because a shared folder may contain no images at all.
-var mediaDirCountCache = struct {
+// dirCountCache 是「按目录计数」的小缓存：平铺目录里每个媒体都会查询同一个目录，
+// 不缓存就是 O(n²) 次 ReadDir。条目超过 4000 个时整体重置。
+type dirCountCache struct {
 	mu    sync.Mutex
-	items map[string]mediaDirCountEntry
-}{items: make(map[string]mediaDirCountEntry)}
+	items map[string]dirCountEntry
+}
 
-type mediaDirCountEntry struct {
+type dirCountEntry struct {
 	count     int
 	expiresAt time.Time
 }
 
 const mediaDirCountTTL = 30 * time.Second
 
-// countMediaFilesInDir 判断平铺目录里是否有多部媒体。结果缓存 30 秒：
-// 平铺目录里每个媒体都会调用一次，缓存前是 O(n²) 次 ReadDir。
+func newDirCountCache() *dirCountCache {
+	return &dirCountCache{items: make(map[string]dirCountEntry)}
+}
+
+func (c *dirCountCache) get(key string, now time.Time) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.items[key]; ok && now.Before(entry.expiresAt) {
+		return entry.count, true
+	}
+	return 0, false
+}
+
+func (c *dirCountCache) put(key string, count int, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.items) > 4000 {
+		c.items = make(map[string]dirCountEntry)
+	}
+	c.items[key] = dirCountEntry{count: count, expiresAt: now.Add(mediaDirCountTTL)}
+}
+
+var (
+	mediaDirFileCountCache = newDirCountCache()
+	mediaDirWorkCountCache = newDirCountCache()
+)
+
+// countMediaFilesInDir counts the video files directly inside dir, stopping once
+// more than one is found. It walks the real directory rather than reusing the
+// loose-image glob because a shared folder may contain no images at all.
 func countMediaFilesInDir(dir string) int {
 	key := filepath.Clean(dir)
 	now := time.Now()
-	mediaDirCountCache.mu.Lock()
-	if entry, ok := mediaDirCountCache.items[key]; ok && now.Before(entry.expiresAt) {
-		mediaDirCountCache.mu.Unlock()
-		return entry.count
+	if count, ok := mediaDirFileCountCache.get(key, now); ok {
+		return count
 	}
-	mediaDirCountCache.mu.Unlock()
 
 	entries, err := os.ReadDir(key)
 	count := 0
@@ -371,13 +424,114 @@ func countMediaFilesInDir(dir string) int {
 		}
 	}
 
-	mediaDirCountCache.mu.Lock()
-	if len(mediaDirCountCache.items) > 4000 {
-		mediaDirCountCache.items = make(map[string]mediaDirCountEntry)
-	}
-	mediaDirCountCache.items[key] = mediaDirCountEntry{count: count, expiresAt: now.Add(mediaDirCountTTL)}
-	mediaDirCountCache.mu.Unlock()
+	mediaDirFileCountCache.put(key, count, now)
 	return count
+}
+
+// countMediaWorksInDir 统计目录里平铺了多少部**不同作品**，用于判断目录级
+// poster.jpg 能不能归给当前条目。判断依据是作品数而不是文件数：同一部片的
+// 多个清晰度/容器版本（xxx - 2160p.strm、xxx - 4k.strm）归一到同一标题键，
+// 只算一部；不同作品（a.strm、b.strm）才算多部。
+// 结果缓存 30 秒，理由同 countMediaFilesInDir。
+func countMediaWorksInDir(dir string) int {
+	key := filepath.Clean(dir)
+	now := time.Now()
+	if count, ok := mediaDirWorkCountCache.get(key, now); ok {
+		return count
+	}
+
+	entries, err := os.ReadDir(key)
+	works := make(map[string]struct{}, 2)
+	if err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			if _, ok := videoExtensions[strings.ToLower(filepath.Ext(entry.Name()))]; !ok {
+				continue
+			}
+			works[mediaWorkKey(entry.Name())] = struct{}{}
+			if len(works) > 1 {
+				break // 只需要判断「超过一部」，剩下的不用数
+			}
+		}
+	}
+	count := len(works)
+
+	mediaDirWorkCountCache.put(key, count, now)
+	return count
+}
+
+// mediaWorkKey 把媒体文件名归一成「作品键」：剥掉分辨率 / 编码 / 容器 / 字幕 /
+// 分盘标记，让同一部片的多版本折叠成同一个键。归一化沿用版本身份的
+// mediaVersionTitleKey（CleanVersionTitle 只去噪、不丢数字），标题里的编号
+// 仍然保留，所以「系列作品 1」「系列作品 2」不会被折成同一部。
+func mediaWorkKey(name string) string {
+	stem := mediaFileStem(name)
+	if stem == "" {
+		stem = strings.TrimSpace(strings.TrimSuffix(name, filepath.Ext(name)))
+	}
+	key := ""
+	if titleKey, _ := mediaVersionTitleKey(stem); titleKey != "" {
+		key = titleKey
+	} else {
+		// 标题被剥空（例如只剩单字母的「X.2022.2160p」）：退回只删发布标记、
+		// 保留全部 token 的键，避免同一部片的多版本被算成两部。
+		key = mediaWorkKeyKeepAllTokens(stem)
+	}
+	if stripped := stripDiscMarkerTokens(key); stripped != "" {
+		return stripped
+	}
+	return key
+}
+
+// discMarkerTokenPattern 匹配分盘 / 分段标记：cd1 disc2 disk1 part1 pt2 vol3 volume4。
+// 只匹配「整 token 就是标记 + 编号」的形式，所以 ABCD-1234 拆出来的 abcd / 1234
+// 不会命中，SD-123 也不会。
+var discMarkerTokenPattern = regexp.MustCompile(`^(?:cd|disc|disk|part|pt|vol|volume)\d{1,3}$`)
+
+// stripDiscMarkerTokens 从已按空格分好的作品键里删掉分盘标记 token。
+// 归一化阶段分隔符（- _ . 空格）已经拆成独立 token，因此「-cd1」「_cd1」
+// 「.cd1」「 cd1」都会变成单独的 cd1 被剥掉，而标题里的 abcd / cdn 这类
+// 连续字母不受影响。全被剥空时返回空串，由调用方回退到剥之前的结果。
+func stripDiscMarkerTokens(key string) string {
+	fields := strings.Fields(key)
+	out := fields[:0]
+	for _, field := range fields {
+		if discMarkerTokenPattern.MatchString(field) {
+			continue
+		}
+		out = append(out, field)
+	}
+	return strings.Join(out, " ")
+}
+
+func mediaWorkKeyKeepAllTokens(stem string) string {
+	lower := strings.ToLower(strings.TrimSpace(stem))
+	for _, pat := range versionTitleDropPatterns {
+		lower = pat.ReplaceAllString(lower, " ")
+	}
+	for _, pat := range multiWordNoise {
+		lower = pat.ReplaceAllString(lower, " ")
+	}
+	fields := strings.FieldsFunc(lower, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	out := fields[:0]
+	for _, field := range fields {
+		if _, noise := noiseTokenSet[field]; noise {
+			continue
+		}
+		if _, release := releaseBoundaryTokenSet[field]; release {
+			continue
+		}
+		if dynamicReleaseBoundaryTokenRE.MatchString(field) {
+			continue
+		}
+		if _, ext := videoExtensions["."+field]; ext {
+			continue
+		}
+		out = append(out, field)
+	}
+	return strings.Join(out, " ")
 }
 
 func firstAdultLooseImage(dir, kind string) string {
