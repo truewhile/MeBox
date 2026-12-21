@@ -2,16 +2,21 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 
 	"github.com/truewhile/MeBox/internal/model"
 	"github.com/truewhile/MeBox/internal/repository"
 )
 
 func (e *EmbyService) mediaItems(ctx context.Context, p ItemsParams) (map[string]any, error) {
-	cacheKey := e.embyItemsCacheKey("items", p)
+	// kind 带版本号：旧缓存里存的是未折叠的 TotalRecordCount，以及深翻时的空页
+	// （见下方折叠分页逻辑）。升级后不能再命中，否则要等 TTL 过期才恢复正常。
+	cacheKey := e.embyItemsCacheKey("items-v2", p)
 	var cached embyItemsCacheValue
 	if e.cache != nil && e.cache.GetJSON(ctx, cacheKey, &cached) {
 		return map[string]any{"Items": cached.Items, "TotalRecordCount": cached.TotalRecordCount, "StartIndex": cached.StartIndex}, nil
@@ -96,22 +101,33 @@ func (e *EmbyService) mediaItems(ctx context.Context, p ItemsParams) (map[string
 		}
 	}
 
-	fetchLimit := p.Limit
-	fetchOffset := p.StartIndex
-	if fetchLimit > 0 && e.shouldCollapseMediaVersions(ctx, p) {
-		// Duplicates across merged local/cloud libraries collapse into one Emby
-		// item with multiple MediaSources. Fetch a wider window so duplicates do
-		// not consume the whole requested page.
-		fetchOffset = 0
-		fetchLimit = p.StartIndex + maxInt(p.Limit*4, p.Limit)
-	}
+	// 折叠把多行合成一张卡，未折叠的行数不能当作分页依据：
+	// 强制窗口（StartIndex + 4×Limit 行）在折叠率 1.33 下只撑得到
+	// StartIndex≈7×Limit，再往后取不满一页、越过折叠区之后整页为空 ——
+	// YAMBY / Infuse 这类每页 20 条的客户端翻到一百多条就再没有下一页。
+	// 这里改成「按批补取、边折叠边判断是否够本页」，总数也按卡片口径统计。
+	collapseVersions := e.shouldCollapseMediaVersions(ctx, p)
 	var rows []model.Media
-	if err := q.Order(order).Offset(fetchOffset).Limit(fetchLimit).Find(&rows).Error; err != nil {
+	if collapseVersions {
+		collapsed, exhausted, err := e.collapseMediaVersionPage(ctx, q, order, p.StartIndex, p.Limit, int(total))
+		if err != nil {
+			return nil, err
+		}
+		if exhausted {
+			// 行已经取到底，折叠结果本身就是总数，不必再单独计数。
+			total = int64(len(collapsed))
+		} else {
+			// 本页没取到底：折叠后的卡片数与行数不同，必须单独数一遍，
+			// 客户端靠 TotalRecordCount 判断什么时候停止翻页。
+			counted, err := e.collapsedMediaVersionCount(ctx, q, order)
+			if err != nil {
+				return nil, err
+			}
+			total = int64(counted)
+		}
+		rows = pageSlice(collapsed, p.StartIndex, p.Limit)
+	} else if err := q.Order(order).Offset(p.StartIndex).Limit(p.Limit).Find(&rows).Error; err != nil {
 		return nil, err
-	}
-	if e.shouldCollapseMediaVersions(ctx, p) {
-		rows = e.collapseMediaVersionRows(ctx, rows)
-		rows = pageSlice(rows, p.StartIndex, p.Limit)
 	}
 	items, err := e.payloadsForMedia(ctx, rows, p.UserID)
 	if err != nil {
@@ -233,22 +249,112 @@ func (e *EmbyService) collapseMediaVersionRows(ctx context.Context, rows []model
 	}
 	out := make([]model.Media, 0, len(rows))
 	indexByKey := make(map[string]int, len(rows))
-	for _, row := range rows {
-		key := e.mediaVersionKey(ctx, &row)
-		if key == "" {
-			out = append(out, row)
-			continue
-		}
-		if idx, ok := indexByKey[key]; ok {
-			if preferMediaVersion(row, out[idx]) {
-				out[idx] = row
-			}
-			continue
-		}
-		indexByKey[key] = len(out)
-		out = append(out, row)
+	for i := range rows {
+		e.mergeCollapsedMediaRow(ctx, &out, indexByKey, &rows[i])
 	}
 	return out
+}
+
+// mergeCollapsedMediaRow 把一行并入折叠结果：同一版本键只留一张卡，遇到更好
+// 的版本就地替换（位置不变，顺序仍是首次出现的顺序）。整页折叠与分批补取
+// 共用这一步，保证两条路径对「哪些行算同一张卡」给出完全一致的答案。
+func (e *EmbyService) mergeCollapsedMediaRow(ctx context.Context, cards *[]model.Media, indexByKey map[string]int, row *model.Media) {
+	key := e.mediaVersionKey(ctx, row)
+	if key == "" {
+		*cards = append(*cards, *row)
+		return
+	}
+	if idx, ok := indexByKey[key]; ok {
+		if preferMediaVersion(*row, (*cards)[idx]) {
+			(*cards)[idx] = *row
+		}
+		return
+	}
+	indexByKey[key] = len(*cards)
+	*cards = append(*cards, *row)
+}
+
+// collapseMediaVersionPage 从排序头部开始分批取行并就地折叠，直到凑满
+// start+limit 张卡片为止；返回折叠后的完整顺序列表（由调用方切片）以及
+// 「符合条件的行是否已经取到底」。
+//
+// 折叠率取决于数据本身（同一部片有几个版本），固定倍数猜窗口必然在深翻时
+// 失效。这里按批推进、批大小指数放大，硬上限是 rawTotal（未折叠的行数），
+// 所以最深的一页最多也就是把结果扫一遍，不会退化成无上限的全表读取。
+func (e *EmbyService) collapseMediaVersionPage(ctx context.Context, q *gorm.DB, order string, start, limit, rawTotal int) ([]model.Media, bool, error) {
+	if rawTotal <= 0 {
+		return nil, true, nil
+	}
+	need := start + limit
+	if limit <= 0 {
+		// limit<=0 表示整列都要，上限就是未折叠的行数。
+		need = rawTotal
+	}
+	if need < 0 {
+		need = 0
+	}
+	capacity := minInt(need, rawTotal)
+	batch := maxInt(need*2, maxInt(limit, 200))
+	if batch > rawTotal {
+		batch = rawTotal
+	}
+	cards := make([]model.Media, 0, capacity)
+	indexByKey := make(map[string]int, capacity)
+	fetched := 0
+	for {
+		var rows []model.Media
+		if err := q.Session(&gorm.Session{}).Order(order).Offset(fetched).Limit(batch).Find(&rows).Error; err != nil {
+			return nil, false, err
+		}
+		for i := range rows {
+			e.mergeCollapsedMediaRow(ctx, &cards, indexByKey, &rows[i])
+		}
+		fetched += len(rows)
+		if len(rows) < batch || fetched >= rawTotal {
+			return cards, true, nil
+		}
+		if len(cards) >= need {
+			return cards, false, nil
+		}
+		// 还不够本页：窗口翻倍再取，但不超过剩余行数。
+		batch *= 2
+		if rest := rawTotal - fetched; batch > rest {
+			batch = rest
+		}
+	}
+}
+
+// collapsedMediaVersionCount 数折叠后的卡片数。折叠键由 mediaVersionKey 在
+// Go 侧算（含库合并、特典目录判定），SQL 里没法 GROUP BY 出来，所以只取组键
+// 用得上的列分批扫一遍，不把整行读进内存。
+func (e *EmbyService) collapsedMediaVersionCount(ctx context.Context, q *gorm.DB, order string) (int, error) {
+	const batchSize = 1000
+	keys := make(map[string]struct{}, batchSize)
+	fetched := 0
+	for {
+		var rows []model.Media
+		err := q.Session(&gorm.Session{}).
+			Select("media.id, media.library_id, media.title, media.original_name, media.year, media.season_num, media.episode_num, media.episode_fraction, media.path, media.tm_db_id, media.bangumi_id").
+			Order(order).
+			Offset(fetched).
+			Limit(batchSize).
+			Find(&rows).Error
+		if err != nil {
+			return 0, err
+		}
+		for i := range rows {
+			key := e.mediaVersionKey(ctx, &rows[i])
+			if key == "" {
+				// 没有折叠键的行各自算一张卡，与 mergeCollapsedMediaRow 一致。
+				key = fmt.Sprintf("\x00row:%d", fetched+i)
+			}
+			keys[key] = struct{}{}
+		}
+		fetched += len(rows)
+		if len(rows) < batchSize {
+			return len(keys), nil
+		}
+	}
 }
 
 func (e *EmbyService) seriesItemsForLibrary(ctx context.Context, libraryID string, p ItemsParams) (map[string]any, error) {
