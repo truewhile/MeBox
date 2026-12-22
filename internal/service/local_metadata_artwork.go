@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,15 @@ func mergeArtworkMetadata(meta *LocalMetadata, mediaPath, showBaseDir, libraryRo
 		meta.PosterURL = localPoster
 	} else if meta.PosterURL == "" && looseArtworkFallbackAllowed(mediaDir, libraryRoot) {
 		meta.PosterURL = firstAdultLooseImage(mediaDir, "poster")
+	} else if isHTTPish(meta.PosterURL) {
+		// 远程候选优先改用本地：远端海报可能早就是死链（实测里番库 1174 条
+		// hembed 地址 HEAD 返 410 Gone），而本地图就躺在同一个目录里。
+		// 这条兜底不看作品身份，所以「同一部片被字幕组后缀拆成多条 .strm」的
+		// 目录也能救回来；它只在前两档都没取到图、且当前是远程地址时生效，
+		// 不会改动本地海报之间的既有优先级。
+		if localPoster := firstLocalPortraitPoster(mediaPath, showBaseDir); localPoster != "" {
+			meta.PosterURL = localPoster
+		}
 	}
 	dirs := []string{mediaDir, showBaseDir}
 	for _, dir := range dirs {
@@ -91,13 +101,22 @@ func localPosterPrimaryCandidates(mediaPath string) []string {
 }
 
 // localPosterGenericCandidates 返回目录级通用海报名。这些名字与具体文件无关，
-// 只能靠目录结构推断归属，调用方需限制为单文件目录。
+// 只能靠目录结构推断归属，调用方需限制为「该目录只有一部作品」。
+//
+// 这里刻意不含 cover：cover.jpg 是音乐库的写法（音乐库用 folder.jpg 为主），
+// 实测全库 14167 条里 cover.jpg 命中 0 次，放进电影目录只会把无关的
+// "封面截图"当海报。
 func localPosterGenericCandidates() []string {
-	return []string{"poster", "folder", "cover", "movie", "show"}
+	return []string{"poster", "folder", "movie", "show"}
 }
 
-// localPosterLooseCandidates 返回兜底候选：弱同名（cover/base/thumb）与 thumb。
-// 它们容易和剧照/横图混淆，所以排在通用海报之后。
+// localPosterLooseCandidates 返回兜底候选：名字能对上这条媒体的图
+// （<stem>-cover / <stem>.cover / <stem> / <stem>-thumb / <stem>.thumb）。
+// 这些名字带文件名信息，所以算「有识别性」，排在目录级通用海报之后。
+//
+// 这里刻意不含裸 thumb / 裸 cover：它们只是文件夹里的公共图，不知道属于
+// 哪部片，拿来凑数会让无关条目共用同一张横图（实测 419 条 poster 指向
+// thumb.jpg，其中 380 条目录里没有任何名字对得上的图）。这种情况应当留空。
 func localPosterLooseCandidates(mediaPath string) []string {
 	b := newPosterCandidateBuilder(16)
 	for _, base := range mediaSidecarBaseVariants(mediaPath) {
@@ -107,7 +126,6 @@ func localPosterLooseCandidates(mediaPath string) []string {
 		b.add(base + "-thumb")
 		b.add(base + ".thumb")
 	}
-	b.add("thumb")
 	return b.names
 }
 
@@ -258,18 +276,19 @@ func firstLocalPoster(mediaPath, showBaseDir string) string {
 			return localPoster
 		}
 	}
-	// 2) 目录级通用海报（poster.jpg 之类）只能靠猜。媒体目录若平铺了多部片子，
-	//    用它会让每个条目显示同一张图（下载站平铺目录的常见情况），所以只在
-	//    单文件目录放行；剧根目录是剧级海报的正常位置，不受此限制。
+	// 2) 目录级通用海报（poster.jpg / folder.jpg）只能靠目录结构推断归属。
+	//    媒体目录要放行需同时满足三项（见 genericPosterAllowedInMediaDir）：
+	//    这条本身没有集号、目录里只有一部作品、图片是竖版。
+	//    剧根目录（showBaseDir）是剧级海报的正常位置，不受这三项限制。
 	for _, dir := range dirs {
-		if dir == mediaDir && countMediaFilesInDir(mediaDir) > 1 {
+		if dir == mediaDir && !genericPosterAllowedInMediaDir(mediaPath, mediaDir) {
 			continue
 		}
 		if localPoster := firstExistingPosterImage(dir, false, localPosterGenericCandidates()...); localPoster != "" {
 			return localPoster
 		}
 	}
-	// 3) 弱同名与 thumb 兜底（容易和剧照混淆，最后才用）。
+	// 3) 名字能对上这条媒体的兜底图（<stem>-thumb / <stem>.cover 等）。
 	loose := localPosterLooseCandidates(mediaPath)
 	for _, dir := range dirs {
 		if localPoster := firstExistingPosterImage(dir, true, loose...); localPoster != "" {
@@ -279,9 +298,75 @@ func firstLocalPoster(mediaPath, showBaseDir string) string {
 	return ""
 }
 
+// genericPosterAllowedInMediaDir 报告媒体目录里的目录级通用海报
+// （poster.jpg / folder.jpg）能否算给 mediaPath 这一条。三项同时成立才放行：
+//
+//	a. 这条本身没有集号：分集的主图应是同名剧照或 <集名>-poster，而不是
+//	   整部作品的目录海报（否则一季 32 集全显示同一张）；
+//	b. 该目录里只有一部作品：下载站常把几十部片子平铺进一个目录，共用一张
+//	   poster.jpg 会让每个条目撞图；
+//	c. 那张图片是竖版（见 portraitPosterImage）。
+//
+// b 判的是「作品」不是「文件个数」：同一部片的 1080p 与 2160p、cd1 与 cd2
+// 是一个作品两个文件，按文件个数判会把它们误当成「平铺了多部片」。
+func genericPosterAllowedInMediaDir(mediaPath, mediaDir string) bool {
+	if season, episode := ParseEpisode(mediaPath); season > 0 || episode > 0 {
+		return false
+	}
+	return countMediaWorksInDir(mediaDir) <= 1
+}
+
+// firstLocalPortraitPoster 在媒体目录（再退到剧根）里找任意一张竖版图，供
+// 「当前海报是远程地址」时优先改用本地图。它**不看作品身份**：只要图片是竖版
+// （宽/高 < 0.85）或者名字明确指向这条媒体就收。用来救那些被「作品身份判成
+// 多部」卡住的目录 —— 真实案例：同一部片的 .strm 带上字幕组后缀后归一化不相等，
+// countMediaWorksInDir 返回 2，firstLocalPoster 的目录级海报被挡掉，目录里明明
+// 躺着一张竖版 poster.jpg 却用不上。
+//
+// 名字顺序：
+//  1. <stem>-poster / <stem>.poster（横竖都收，名字明确指向这条媒体）；
+//  2. poster / folder / movie / show（要求竖版；分集条目不参与媒体目录这一档，
+//     否则一季每集都会退化成同一张整剧海报）；
+//  3. <stem>-cover / <stem>.cover / <stem> / <stem>-thumb / <stem>.thumb（要求竖版）。
+func firstLocalPortraitPoster(mediaPath, showBaseDir string) string {
+	mediaDir := filepath.Dir(mediaPath)
+	dirs := []string{mediaDir}
+	if showBaseDir != "" && !samePath(showBaseDir, mediaDir) {
+		dirs = append(dirs, showBaseDir)
+	}
+	primary := localPosterPrimaryCandidates(mediaPath)
+	for _, dir := range dirs {
+		if img := firstExistingPosterImage(dir, true, primary...); img != "" {
+			return img
+		}
+	}
+	episodic := false
+	if season, episode := ParseEpisode(mediaPath); season > 0 || episode > 0 {
+		episodic = true
+	}
+	generic := localPosterGenericCandidates()
+	for _, dir := range dirs {
+		if dir == mediaDir && episodic {
+			continue
+		}
+		if img := firstExistingPosterImage(dir, false, generic...); img != "" {
+			return img
+		}
+	}
+	loose := localPosterLooseCandidates(mediaPath)
+	for _, dir := range dirs {
+		if img := firstExistingPosterImage(dir, false, loose...); img != "" {
+			return img
+		}
+	}
+	return ""
+}
+
 // firstExistingPosterImage 在 dir 里按名字顺序找第一张可用海报。
-// explicit=true 时用于同名前缀海报：横版也接受，但要求能解码且不是占位小图；
-// explicit=false 时用于目录级通用名：沿用竖图过滤，避免把横版截图当海报。
+// explicit=true 时用于名字明确指向这条媒体的图（<stem>-poster / <stem>-thumb）：
+// 横版也接受，但要求能解码且不是占位小图；
+// explicit=false 时用于目录级通用名（poster.jpg / folder.jpg）：必须是竖版
+// （见 portraitPosterImage），否则横版截图/剧照会被当成海报。
 func firstExistingPosterImage(dir string, explicit bool, names ...string) string {
 	if dir == "" {
 		return ""
@@ -301,7 +386,7 @@ func firstExistingPosterImage(dir string, explicit bool, names ...string) string
 				}
 				continue
 			}
-			if likelyPosterImage(path) {
+			if portraitPosterImage(path) {
 				return filepath.Clean(path)
 			}
 		}
@@ -378,6 +463,214 @@ func countMediaFilesInDir(dir string) int {
 	mediaDirCountCache.items[key] = mediaDirCountEntry{count: count, expiresAt: now.Add(mediaDirCountTTL)}
 	mediaDirCountCache.mu.Unlock()
 	return count
+}
+
+// mediaDirWorksCache 与 mediaDirCountCache 同一套路（30 秒 TTL）。
+// 平铺目录里每个媒体都会问一次「这目录里几部作品」，不缓存就是 O(n²) 次 ReadDir。
+var mediaDirWorksCache = struct {
+	mu    sync.Mutex
+	items map[string]mediaDirWorksEntry
+}{items: make(map[string]mediaDirWorksEntry)}
+
+type mediaDirWorksEntry struct {
+	works     int
+	expiresAt time.Time
+}
+
+// countMediaWorksInDir 统计 dir 下（不递归）有几部「作品」，找到第 2 部就返回。
+//
+// 与 countMediaFilesInDir 的区别：同一部片的 1080p / 2160p、cd1 / cd2 是多个
+// 文件、一部作品，只算 1。按文件个数判「平铺目录」会把「一部片多个版本」的
+// 目录误判成多部片，于是丢掉本该采用的 poster.jpg（真实案例：
+// 电影\完美世界剧场版 九劫焚天 (2026)\ 里 1080p 与 2160p 两个 .strm，
+// 结果横版 thumb.jpg 顶替了竖版 poster.jpg）。
+func countMediaWorksInDir(dir string) int {
+	key := filepath.Clean(dir)
+	now := time.Now()
+	mediaDirWorksCache.mu.Lock()
+	if entry, ok := mediaDirWorksCache.items[key]; ok && now.Before(entry.expiresAt) {
+		mediaDirWorksCache.mu.Unlock()
+		return entry.works
+	}
+	mediaDirWorksCache.mu.Unlock()
+
+	entries, err := os.ReadDir(key)
+	works := 0
+	if err == nil {
+		seen := make([]string, 0, 4)
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			stem, ok := mediaFileNameStem(entry.Name())
+			if !ok {
+				continue
+			}
+			identity := workIdentityKey(stem)
+			if identity == "" {
+				// 纯技术名文件（1080p.mkv 之类）归一化后空了，退回文件名本体，
+				// 否则一堆这种文件会被并成"一部作品"。
+				identity = strings.ToLower(stem)
+			}
+			duplicate := false
+			for _, existing := range seen {
+				if sameMediaWork(existing, identity) {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate {
+				continue
+			}
+			works++
+			if works > 1 {
+				break
+			}
+			seen = append(seen, identity)
+		}
+	}
+
+	mediaDirWorksCache.mu.Lock()
+	if len(mediaDirWorksCache.items) > 4000 {
+		mediaDirWorksCache.items = make(map[string]mediaDirWorksEntry)
+	}
+	mediaDirWorksCache.items[key] = mediaDirWorksEntry{works: works, expiresAt: now.Add(mediaDirCountTTL)}
+	mediaDirWorksCache.mu.Unlock()
+	return works
+}
+
+// mediaFileNameStem 返回媒体文件名去扩展名的部分；保留下载扩展名的写法
+// （竞女01.mkv.strm）会再剥一层视频扩展，否则 "mkv" 会混进作品身份键。
+// 不是视频文件时 ok=false。
+func mediaFileNameStem(name string) (string, bool) {
+	rawExt := filepath.Ext(name)
+	if _, ok := videoExtensions[strings.ToLower(rawExt)]; !ok {
+		return "", false
+	}
+	stem := strings.TrimSuffix(name, rawExt)
+	if inner := filepath.Ext(stem); inner != "" {
+		if _, ok := videoExtensions[strings.ToLower(inner)]; ok {
+			stem = strings.TrimSuffix(stem, inner)
+		}
+	}
+	return stem, true
+}
+
+// sameMediaWork 判断两个归一化后的作品身份键是否属于同一部作品：只认完全相等。
+//
+// 必须保持「只认相等」，这就是「数字后缀算不同作品」那条例外的实现方式：
+// 归一化只剥技术标记、不剪片名里的数字，所以 `娜娜14` 与 `娜娜141`、
+// `复仇者联盟` 与 `复仇者联盟2`（A 是 B 的前缀、剩余只有数字）归一化后仍是两个
+// 不同的键。任何前缀/相似度合并都会把它们并成一部，让 poster.jpg 分错片。
+// 简繁/译名同样不合并。
+func sameMediaWork(a, b string) bool {
+	return a != "" && a == b
+}
+
+// workBracketBlockRe 匹配方括号/【】/花括号括起来的整段，多为字幕组名或站点标签。
+var workBracketBlockRe = regexp.MustCompile(`\[[^\]]*\]|【[^】]*】|\{[^}]*\}|｛[^｝]*｝`)
+
+// workMarkerTokenRe 匹配整段丢弃的季集/分盘标记（已小写）：
+// s01e02 / s01 / e02 / ep02 / cd1 / disc1 / part1 / pt1。
+var workMarkerTokenRe = regexp.MustCompile(`^(?:s\d{1,2}e\d{1,3}|s\d{1,2}|e\d{1,4}|ep\d{1,4}|cd\d{1,2}|disc\d{1,2}|part\d{1,3}|pt\d{1,3})$`)
+
+// workCNMarkerTokenRe 匹配没被分隔符拆开的中文集号：第3集 / 第12話 / 第三集。
+var workCNMarkerTokenRe = regexp.MustCompile(`^第[0-9一二三四五六七八九十百零两]+[集话話期]$`)
+
+// workSeparators 是归一化时一律抹平的分隔符（含全角空格与制表符）。
+const workSeparators = " \t\u3000._-—–·()（）[]【】{}｛｝"
+
+// workVersionTokens 是版本类标记（分辨率/编码/片源/压制/音轨），归一化整段丢弃。
+var workVersionTokens = map[string]struct{}{
+	"2160p": {}, "1080p": {}, "1080i": {}, "720p": {}, "480p": {},
+	"4k": {}, "uhd": {}, "hdr": {},
+	"bluray": {}, "webdl": {}, "webrip": {}, "web": {}, "hdtv": {},
+	"remux": {}, "proper": {}, "repack": {},
+	"x264": {}, "x265": {}, "h264": {}, "h265": {}, "hevc": {},
+	"aac": {}, "ac3": {}, "dts": {}, "flac": {},
+}
+
+// workLanguageTokens 是语言/字幕标记，归一化整段丢弃。
+var workLanguageTokens = map[string]struct{}{
+	"chs": {}, "cht": {}, "gb": {}, "big5": {}, "sc": {}, "tc": {},
+	"简繁": {}, "简体": {}, "繁体": {}, "中字": {}, "国语": {}, "双语": {},
+}
+
+// workIdentityKey 把媒体文件名归一化成「作品身份」键：同一部作品的不同版本、
+// 不同分盘、不同集号、不同字幕组名归一化后得到同一个键。
+//
+// 剥掉的标记（见 workVersionTokens / workLanguageTokens / workMarkerTokenRe）：
+//   - 方括号/【】/花括号括起来的整段（字幕组名、站点标签）；
+//   - 分辨率编码片源：2160p 1080p 1080i 720p 480p 4k uhd hdr bluray
+//     web-dl webrip web hdtv remux proper repack x264 x265 h264 h265 hevc
+//     aac ac3 dts flac；
+//   - 分盘：cd1 cd2 disc1 part1 pt1（连同前面的分隔符）；
+//   - 集号：S01E02 / E02 / EP02 / 第3集 / 第3話；
+//   - 季号：S01 / Season 1；
+//   - 语言字幕：chs cht gb big5 sc tc 简繁 简体 繁体 中字 国语 双语；
+//   - 所有分隔符：空格 . _ - — – · () （） [] 【】。
+//
+// 片名本身（含片名里的数字，如「白蛇3」）不做任何裁剪，也不做简繁/译名合并。
+func workIdentityKey(stem string) string {
+	s := strings.ToLower(strings.TrimSpace(stem))
+	if s == "" {
+		return ""
+	}
+	s = workBracketBlockRe.ReplaceAllString(s, " ")
+	// 带连字符的复合标记先抹平，否则拆开后只剩 blu/ray、web/dl 这些残片。
+	s = strings.NewReplacer("blu-ray", "bluray", "web-dl", "webdl", "web-rip", "webrip").Replace(s)
+	tokens := strings.FieldsFunc(s, func(r rune) bool { return strings.ContainsRune(workSeparators, r) })
+	kept := make([]string, 0, len(tokens))
+	dropNextNumber := false
+	for _, tok := range tokens {
+		if dropNextNumber && isAllDigits(tok) {
+			dropNextNumber = false
+			continue
+		}
+		dropNextNumber = false
+		switch tok {
+		case "season", "s", "季", "第":
+			// Season 1 / 第 3 集 里的数字与量词跟着一起丢。
+			dropNextNumber = true
+			continue
+		case "集", "话", "話", "期":
+			continue
+		}
+		if workMarkerTokenRe.MatchString(tok) || workCNMarkerTokenRe.MatchString(tok) {
+			continue
+		}
+		if _, ok := workVersionTokens[tok]; ok {
+			continue
+		}
+		if workLanguageToken(tok) {
+			continue
+		}
+		kept = append(kept, tok)
+	}
+	return strings.Join(kept, "")
+}
+
+// workLanguageToken 判断一个 token 是不是纯语言/字幕标记。
+// 除了单个标记（chs / 中字），还要吃掉连写形式：片名尾部常见「简繁中字」
+// 「简体中字」「国语双语」这种没有分隔符的拼接，逐个剥掉已知标记后为空即判定。
+func workLanguageToken(tok string) bool {
+	if _, ok := workLanguageTokens[tok]; ok {
+		return true
+	}
+	rest := tok
+	for rest != "" {
+		matched := ""
+		for word := range workLanguageTokens {
+			if len(word) > len(matched) && strings.HasPrefix(rest, word) {
+				matched = word
+			}
+		}
+		if matched == "" {
+			return false
+		}
+		rest = rest[len(matched):]
+	}
+	return true
 }
 
 func firstAdultLooseImage(dir, kind string) string {
@@ -459,6 +752,24 @@ func likelyPosterImage(path string) bool {
 		return false
 	}
 	return cfg.Height >= cfg.Width
+}
+
+// maxGenericPosterAspect 是目录级通用海报（poster.jpg / folder.jpg）允许的最大
+// 宽高比（宽/高）。竖版海报通常 0.6–0.72；0.85 以上已接近方图或横图，
+// 多半是剧照/截图（真实案例里 2911x1636 的 thumb.jpg 就被当成了海报）。
+const maxGenericPosterAspect = 0.85
+
+// portraitPosterImage 判定目录级通用名的图片能否当海报：必须是明显竖版。
+// 解不开的图片沿用历史行为视为可用，避免个别编码不支持时把整张海报丢掉。
+func portraitPosterImage(path string) bool {
+	cfg, ok := posterImageConfig(path)
+	if !ok {
+		return true
+	}
+	if cfg.Width < minPosterEdge || cfg.Height < minPosterEdge {
+		return false
+	}
+	return float64(cfg.Width)/float64(cfg.Height) < maxGenericPosterAspect
 }
 
 // explicitPosterImage 判定显式命名的海报（<stem>-poster.jpg 等）：
