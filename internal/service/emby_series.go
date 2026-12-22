@@ -344,6 +344,12 @@ func (e *EmbyService) seriesGroupsFromMedia(ctx context.Context, rows []model.Me
 			}
 			return group.Episodes[i].CreatedAt.Before(group.Episodes[j].CreatedAt)
 		})
+		// 整部剧的封面用剧根的竖版海报：分集的 PosterURL 是这一集的剧照（横图），
+		// 继承下来会让 Series 卡片显示一张横图剧照。剧根取不到竖版海报时保持
+		// 上面从成员行继承的结果（向后兼容）。分集自己的 PosterURL 不动。
+		if poster := seriesGroupRootPoster(group.Episodes); poster != "" {
+			group.PosterURL = poster
+		}
 		groups = append(groups, group)
 	}
 	return groups
