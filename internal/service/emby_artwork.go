@@ -153,9 +153,10 @@ func (e *EmbyService) ImageInfos(ctx context.Context, id string) []map[string]an
 			continue
 		}
 		seen[raw] = true
-		// ImageTag 让客户端判断自己缓存的图片是否还有效：远程条目的真实
-		// ImageTags 会随远端换图变化，拿不到时才退化为条目 ID（恒定值）。
-		tag := id
+		// ImageTag 让客户端判断自己缓存的图片是否还有效：远程条目用远端记录
+		// 的真实 tag（会随远端换图变化）；本地条目用「条目 ID + 海报文件内容
+		// 指纹」，换了海报就会变，读不到文件元数据时退化为条目 ID。
+		tag := artworkContentTag(id, raw)
 		if e.remote != nil {
 			if remoteTag := e.remote.RemoteImageTagOfEncodedID(ctx, id, imageType); remoteTag != "" {
 				tag = remoteTag
@@ -221,7 +222,8 @@ func (e *EmbyService) rememberLibraryCover(id, cover string) {
 
 // libraryCoverArtwork 解析媒体库封面,与网页媒体库封面逻辑一致:
 //  1. 用户手动设置的 cover_url 优先;
-//  2. 否则取库内最近的一批成员,按 seriesArtworkScore(同网页 artworkScore)
+//  2. 剧集类库(tv / anime)优先用库内任一剧根的竖版 poster.jpg,避免拿分集剧照;
+//  3. 否则取库内最近的一批成员,按 seriesArtworkScore(同网页 artworkScore)
 //     挑出评分最高的那张海报作为封面。
 //
 // Emby 主图只能显示单张,因此返回的正是网页拼图里最靠前的那张。
@@ -238,6 +240,12 @@ func (e *EmbyService) libraryCoverArtwork(ctx context.Context, id string) string
 	}
 	if strings.TrimSpace(lib.CoverURL) != "" {
 		cover := lib.CoverURL
+		e.rememberLibraryCover(id, cover)
+		return cover
+	}
+	// 剧集库的成员行是分集，按 seriesArtworkScore 挑到的多是横版剧照；
+	// 优先用库内任一剧根的竖版 poster.jpg，取不到再走下面的评分逻辑。
+	if cover := e.episodeLibraryRootPoster(ctx, lib); cover != "" {
 		e.rememberLibraryCover(id, cover)
 		return cover
 	}

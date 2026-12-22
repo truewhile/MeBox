@@ -46,10 +46,11 @@ func embyVirtualFoldersHandler(svc *service.Container) gin.HandlerFunc {
 			}
 			// 库封面广告:能解析出封面时才填 ImageTags.Primary,让客户端去请求
 			// /Items/{libID}/Images/Primary(MediaFolders 是老式端点,客户端主要
-			// 靠 ImageTags 判断有无主图)。
+			// 靠 ImageTags 判断有无主图)。tag 与 /Views 走同一份实现，用
+			// 「库 ID + 成员海报指纹」，库内容变化时客户端才会重拉封面。
 			imageTags := map[string]string{}
-			if svc.Emby.LibraryHasCover(c.Request.Context(), lib.ID) {
-				imageTags["Primary"] = lib.ID
+			if tag := svc.Emby.LibraryPrimaryImageTag(c.Request.Context(), lib.ID); tag != "" {
+				imageTags["Primary"] = tag
 			}
 			out = append(out, gin.H{
 				"Name":               lib.Name,
