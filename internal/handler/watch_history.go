@@ -299,8 +299,25 @@ func historyStatsBreakdowns(ctx context.Context, svc *service.Container, userID 
 	return daily, byType, recent
 }
 
+// continueSeriesKey 把同一部剧的多集历史折叠成一条「继续播放」。
+// 远程挂载条目按挂载 ID 隔离，避免不同 Emby 服务器同名剧互相合并。
+func continueSeriesKey(m *model.Media) string {
+	if m == nil {
+		return ""
+	}
+	key := service.ContinueSeriesKey(m)
+	if key == "" {
+		return ""
+	}
+	if mountID, _, ok := service.DecodeEmbyRemoteID(m.ID); ok {
+		return "emby:" + mountID + "|" + key
+	}
+	return key
+}
+
 // historyContinueHandler returns "Continue Watching" rows: incomplete
-// items, most recent first.
+// items, most recent first. Episodes of the same series collapse to the
+// most recently watched episode.
 func historyContinueHandler(svc *service.Container) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uid, _ := c.Get(middleware.CtxUserID)
@@ -313,35 +330,51 @@ func historyContinueHandler(svc *service.Container) gin.HandlerFunc {
 		if err := svc.Repo.DB.
 			Where("user_id = ? AND completed = ?", userID, false).
 			Order("watched_at desc").
-			Limit(limit).
 			Find(&rows).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		// Hydrate media in one query.
+		// Hydrate local media in bounded chunks: the candidate list can be
+		// larger than limit because a long series contributes many rows.
 		ids := make([]string, 0, len(rows))
 		for _, r := range rows {
 			ids = append(ids, r.MediaID)
 		}
-		var media []model.Media
-		if len(ids) > 0 {
-			_ = svc.Repo.DB.Where("id IN ?", ids).Find(&media).Error
+		mIdx := make(map[string]model.Media, len(rows))
+		const mediaBatch = 400
+		for start := 0; start < len(ids); start += mediaBatch {
+			end := min(start+mediaBatch, len(ids))
+			var media []model.Media
+			if err := svc.Repo.DB.Where("id IN ?", ids[start:end]).Find(&media).Error; err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			for _, m := range media {
+				mIdx[m.ID] = m
+			}
 		}
-		mIdx := make(map[string]model.Media, len(media))
-		for _, m := range media {
-			mIdx[m.ID] = m
-		}
-		out := make([]gin.H, 0, len(rows))
+		out := make([]gin.H, 0, limit)
 		staleIDs := make([]string, 0)
+		seenSeries := make(map[string]bool)
 		for _, r := range rows {
+			if len(out) >= limit {
+				break
+			}
 			m, ok := mIdx[r.MediaID]
 			if ok {
-				if mediaVisibleForRequest(c, svc, &m) {
-					out = append(out, gin.H{
-						"history": r,
-						"media":   m,
-					})
+				if !mediaVisibleForRequest(c, svc, &m) {
+					continue
 				}
+				if key := continueSeriesKey(&m); key != "" {
+					if seenSeries[key] {
+						continue
+					}
+					seenSeries[key] = true
+				}
+				out = append(out, gin.H{
+					"history": r,
+					"media":   m,
+				})
 				continue
 			}
 
@@ -352,6 +385,12 @@ func historyContinueHandler(svc *service.Container) gin.HandlerFunc {
 					remoteMedia, detailErr := svc.EmbyRemote.RemoteMediaDetail(c.Request.Context(), mount, acct, remoteID)
 					if detailErr == nil && remoteMedia != nil {
 						if mediaVisibleForRequest(c, svc, remoteMedia) {
+							if key := continueSeriesKey(remoteMedia); key != "" {
+								if seenSeries[key] {
+									continue
+								}
+								seenSeries[key] = true
+							}
 							out = append(out, gin.H{
 								"history": r,
 								"media":   *remoteMedia,

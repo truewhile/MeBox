@@ -26,6 +26,30 @@ func mediaSeriesKey(media model.Media) string {
 	return compactSeriesKey(mediaSeriesRawKey(media))
 }
 
+// ContinueSeriesKey 返回「继续观看 / 继续播放」折叠同一部剧的分组键。
+// 只有剧集参与折叠；电影等独立条目返回空串。
+func ContinueSeriesKey(m *model.Media) string {
+	if m == nil {
+		return ""
+	}
+	if !mediaIsEpisode(m) && strings.TrimSpace(m.SeriesID) == "" {
+		return ""
+	}
+	return mediaSeriesKey(*m)
+}
+
+// ContinueRemoteSeriesKey 返回挂载 Emby 远程剧集在继续播放里的分组键。
+// 远程剧集的 SeriesId 只在远程条目载荷里出现，需按挂载隔离避免串剧。
+func ContinueRemoteSeriesKey(mediaID string, item map[string]any) string {
+	seriesID, _ := item["SeriesId"].(string)
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return ""
+	}
+	mountID, _, _ := DecodeEmbyRemoteID(mediaID)
+	return "emby:" + mountID + "|" + seriesID
+}
+
 func mediaSeriesRawKey(media model.Media) string {
 	fromPath := seriesTitleFromMediaPath(media.Path)
 	if seriesTitleIsGenericContainer(fromPath, media) {

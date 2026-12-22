@@ -527,11 +527,18 @@ func (e *EmbyService) resumableItems(ctx context.Context, p ItemsParams) (map[st
 	// 足够准确。
 	needed := p.StartIndex + p.Limit
 	slots := make([]resumeSlot, 0, len(hist))
-	localTotal, remoteTotal := 0, 0
+	seenSeries := map[string]bool{}
+	localTotal, remoteAccepted := 0, 0
 	for _, h := range hist {
 		if m, ok := byID[h.MediaID]; ok {
 			if p.ParentID != "" && !resumeMatchesParent(ctx, e, p.ParentID, m.LibraryID, m.SeriesID, m) {
 				continue
+			}
+			if key := ContinueSeriesKey(m); key != "" {
+				if seenSeries[key] {
+					continue
+				}
+				seenSeries[key] = true
 			}
 			localTotal++
 			slots = append(slots, resumeSlot{item: e.itemPayload(ctx, m, favSet[h.MediaID], h.PositionMs, false)})
@@ -540,7 +547,6 @@ func (e *EmbyService) resumableItems(ctx context.Context, p ItemsParams) (map[st
 		if e.remote == nil || !IsEmbyRemoteID(h.MediaID) {
 			continue
 		}
-		remoteTotal++
 		slots = append(slots, resumeSlot{fetch: &resumeRemoteFetch{hist: h}})
 	}
 	for {
@@ -595,19 +601,30 @@ func (e *EmbyService) resumableItems(ctx context.Context, p ItemsParams) (map[st
 					continue
 				}
 			}
+			if key := ContinueRemoteSeriesKey(f.hist.MediaID, item); key != "" {
+				if seenSeries[key] {
+					continue
+				}
+				seenSeries[key] = true
+			}
+			remoteAccepted++
 			item["UserData"] = applyMeBoxUserData(item["UserData"], &f.hist, favSet[f.hist.MediaID])
 			slots[i].item = item
 		}
 	}
 	items := make([]map[string]any, 0, p.Limit)
+	unresolvedRemote := 0
 	for i := range slots {
 		if slots[i].item == nil {
+			if f := slots[i].fetch; f != nil && !f.done {
+				unresolvedRemote++
+			}
 			continue
 		}
 		items = append(items, slots[i].item)
 	}
 
-	total := int64(localTotal + remoteTotal)
+	total := int64(localTotal + remoteAccepted + unresolvedRemote)
 	if p.StartIndex >= len(items) {
 		return map[string]any{"Items": []map[string]any{}, "TotalRecordCount": total, "StartIndex": p.StartIndex}, nil
 	}

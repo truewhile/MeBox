@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -180,6 +181,60 @@ func TestEmbyItemsFiltersResumableForHome(t *testing.T) {
 	items := out["Items"].([]map[string]any)
 	if len(items) != 1 || items[0]["Id"] != resumable.ID {
 		t.Fatalf("resumable filter returned wrong items: %#v", items)
+	}
+}
+
+func TestEmbyResumeItemsCollapsesSeriesToLatestEpisode(t *testing.T) {
+	svc := newTestEmbyService(t)
+	viewer := &model.User{Base: model.Base{ID: "user-1"}, Username: "viewer", Role: "user", Tier: "free", IsActive: true}
+	if err := svc.repo.User.Create(t.Context(), viewer); err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+	lib := model.Library{Name: "剧集", Path: `/media/tv`, Type: "tv", Enabled: true}
+	if err := svc.repo.Library.Create(t.Context(), &lib); err != nil {
+		t.Fatalf("create library: %v", err)
+	}
+	now := time.Now()
+	for i := 1; i <= 5; i++ {
+		m := model.Media{
+			Base:       model.Base{ID: "ep-" + strconv.Itoa(i)},
+			LibraryID:  lib.ID,
+			Title:      "测试剧",
+			Path:       "/media/tv/测试剧/Season 1/S01E0" + strconv.Itoa(i) + ".mkv",
+			SeasonNum:  1,
+			EpisodeNum: i,
+			DurationSec: 120,
+		}
+		if err := svc.repo.DB.Create(&m).Error; err != nil {
+			t.Fatalf("create media: %v", err)
+		}
+		if err := svc.repo.DB.Create(&model.PlaybackHistory{
+			UserID:     viewer.ID,
+			MediaID:    m.ID,
+			PositionMs: 30_000,
+			DurationMs: 120_000,
+			WatchedAt:  now.Add(time.Duration(i-5) * time.Minute),
+			Completed:  false,
+		}).Error; err != nil {
+			t.Fatalf("create history: %v", err)
+		}
+	}
+
+	out, err := svc.Items(t.Context(), ItemsParams{
+		UserID:    viewer.ID,
+		Filters:   []string{"IsResumable"},
+		Recursive: true,
+		Limit:     50,
+	})
+	if err != nil {
+		t.Fatalf("resumable items: %v", err)
+	}
+	items := out["Items"].([]map[string]any)
+	if len(items) != 1 || items[0]["Id"] != "ep-5" {
+		t.Fatalf("resume should collapse series to latest episode, got %#v", items)
+	}
+	if out["TotalRecordCount"] != int64(1) {
+		t.Fatalf("total = %v, want 1", out["TotalRecordCount"])
 	}
 }
 
