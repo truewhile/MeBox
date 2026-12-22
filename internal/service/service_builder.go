@@ -130,7 +130,7 @@ func (b *serviceContainerBuilder) initContentServices() {
 	b.c.FileManager = NewFileManagerService(b.cfg, b.log, b.repos)
 	b.c.DLNA = NewDLNAService(b.log)
 	b.c.Storage = NewStorageService(b.log, b.repos)
-	b.c.Emby = NewEmbyService(b.cfg, b.log, b.repos).SetTMDbProvider(b.c.TMDb).SetAdultProvider(b.c.Scraper.adult)
+	b.c.Emby = NewEmbyService(b.cfg, b.log, b.repos).SetTMDbProvider(b.c.TMDb).SetAdultProvider(b.c.Scraper.adult).SetRuntimeCache(b.c.Cache)
 	// 人员接口与 Emby 的 People/Persons 共用同一份查询视图。
 	b.c.Emby.SetPersonQuery(b.c.PersonQuery)
 	// 发现类查询（NextUp / Similar / Genres）：Emby 兼容层与媒体库筛选共用。

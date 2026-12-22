@@ -109,23 +109,64 @@ func (e *EmbyService) mediaItems(ctx context.Context, p ItemsParams) (map[string
 	collapseVersions := e.shouldCollapseMediaVersions(ctx, p)
 	var rows []model.Media
 	if collapseVersions {
-		collapsed, exhausted, err := e.collapseMediaVersionPage(ctx, q, order, p.StartIndex, p.Limit, int(total))
-		if err != nil {
-			return nil, err
+		// 折叠后的卡片总数与分页位置无关，但算一次要扫全表的 11 列并在 Go 侧
+		// 逐行算版本键（里番库 4201 行实测 ~1.5s）。按「过滤条件（不含分页）」缓存，
+		// 客户端逐页翻时只有第一页付这笔钱，后续页直接复用。
+		totalProbe := p
+		totalProbe.StartIndex = 0
+		totalProbe.Limit = 0
+		totalKey := e.embyItemsCacheKey("items-v2-total", totalProbe)
+		orderKey := e.embyItemsCacheKey("items-v2-order", totalProbe)
+		ttl := time.Duration(e.mediaCacheTTLSeconds()) * time.Second
+
+		// 折叠后的卡片顺序也缓存：不同 StartIndex 共享同一份顺序，后续页只需
+		// 按 id 取当页的 20 行，不必再从头折叠一遍全表。
+		var orderedIDs []string
+		orderCached := false
+		if e.cache != nil {
+			orderCached = e.cache.GetJSON(ctx, orderKey, &orderedIDs) && len(orderedIDs) > 0
 		}
-		if exhausted {
-			// 行已经取到底，折叠结果本身就是总数，不必再单独计数。
-			total = int64(len(collapsed))
+		if orderCached {
+			total = int64(len(orderedIDs))
+			start := p.StartIndex
+			if start < len(orderedIDs) {
+				end := minInt(start+p.Limit, len(orderedIDs))
+				pageIDs := orderedIDs[start:end]
+				var fetched []model.Media
+				if err := e.repo.DB.WithContext(ctx).Where("media.id IN ?", pageIDs).Find(&fetched).Error; err != nil {
+					return nil, err
+				}
+				byID := make(map[string]model.Media, len(fetched))
+				for _, m := range fetched {
+					byID[m.ID] = m
+				}
+				rows = make([]model.Media, 0, len(pageIDs))
+				for _, pageID := range pageIDs {
+					if m, ok := byID[pageID]; ok {
+						rows = append(rows, m)
+					}
+				}
+			}
+			if e.cache != nil {
+				e.cache.SetJSON(ctx, totalKey, total, ttl)
+			}
 		} else {
-			// 本页没取到底：折叠后的卡片数与行数不同，必须单独数一遍，
-			// 客户端靠 TotalRecordCount 判断什么时候停止翻页。
-			counted, err := e.collapsedMediaVersionCount(ctx, q, order)
+			// 未命中：全量折叠一次（limit=0 表示取到行尾），结果同时作为当页数据源。
+			all, _, err := e.collapseMediaVersionPage(ctx, q, order, 0, 0, int(total))
 			if err != nil {
 				return nil, err
 			}
-			total = int64(counted)
+			orderedIDs = make([]string, 0, len(all))
+			for i := range all {
+				orderedIDs = append(orderedIDs, all[i].ID)
+			}
+			total = int64(len(all))
+			rows = pageSlice(all, p.StartIndex, p.Limit)
+			if e.cache != nil {
+				e.cache.SetJSON(ctx, orderKey, orderedIDs, ttl)
+				e.cache.SetJSON(ctx, totalKey, total, ttl)
+			}
 		}
-		rows = pageSlice(collapsed, p.StartIndex, p.Limit)
 	} else if err := q.Order(order).Offset(p.StartIndex).Limit(p.Limit).Find(&rows).Error; err != nil {
 		return nil, err
 	}
