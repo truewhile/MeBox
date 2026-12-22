@@ -22,7 +22,23 @@ func mediaSidecarBase(mediaPath string) string {
 }
 
 // mediaFileStem 去掉最终扩展名；若为 .strm 且前一层是视频扩展，再剥一层。
+// 返回的词干已修掉首尾空白，供标题解析等"与文件系统无关"的调用方使用。
 func mediaFileStem(name string) string {
+	return strings.TrimSpace(mediaFileStemKeepSpace(name))
+}
+
+// mediaFileStemKeepSpace 的剥扩展规则与 mediaFileStem 完全一致，只是不修词干尾部
+// 空白：真实库里存在「<片名> .strm」这种扩展名前带空格的命名，磁盘上的边车是
+// 「<片名> -poster.jpg」。若在这里把空格修掉，拼出来的候选名会比磁盘文件名少一个
+// 空格，同名海报 / NFO / 字幕就永远匹配不上。
+//
+//	movie.mkv            → movie
+//	movie.strm           → movie
+//	movie.mkv.strm       → movie
+//	Show.S01E01.mp4.strm → Show.S01E01
+//	SHOW-1001 .strm → "SHOW-1001 "（保留尾部空格）
+func mediaFileStemKeepSpace(name string) string {
+	// 文件名整体首尾的空白没有语义，先修掉；要保留的是扩展名前面那个空格。
 	name = strings.TrimSpace(name)
 	if name == "" || name == "." {
 		return ""
@@ -36,18 +52,24 @@ func mediaFileStem(name string) string {
 			}
 		}
 	}
-	return strings.TrimSpace(stem)
+	return stem
 }
 
-// mediaSidecarBaseVariants 返回匹配用的基名候选：共享词干优先，其次保留单层剥扩展
-// （兼容历史上写成 name.mkv.nfo / name.mkv-poster.jpg 的边车）。
+// mediaSidecarBaseVariants 返回匹配用的基名候选，顺序即优先级：
+//  1. 共享词干（原样，保留扩展名前那个空格）
+//  2. 保留单层剥扩展的原样写法（兼容 name.mkv.nfo / name.mkv-poster.jpg）
+//  3. 上面两条去空格的写法（兼容历史上本来就不带空格的命名）
 func mediaSidecarBaseVariants(mediaPath string) []string {
-	stem := mediaSidecarBase(mediaPath)
-	single := strings.TrimSuffix(filepath.Base(strings.TrimSpace(mediaPath)), filepath.Ext(mediaPath))
-	single = strings.TrimSpace(single)
-	out := make([]string, 0, 2)
+	clean := strings.ReplaceAll(strings.TrimSpace(mediaPath), "\\", "/")
+	base := filepath.Base(clean)
+	if base == "" || base == "." {
+		return nil
+	}
+	rawStem := mediaFileStemKeepSpace(base)
+	rawSingle := strings.TrimSuffix(base, filepath.Ext(base))
+	out := make([]string, 0, 4)
 	seen := map[string]struct{}{}
-	for _, item := range []string{stem, single} {
+	for _, item := range []string{rawStem, rawSingle, strings.TrimSpace(rawStem), strings.TrimSpace(rawSingle)} {
 		if item == "" || item == "." {
 			continue
 		}
