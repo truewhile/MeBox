@@ -299,35 +299,36 @@ func firstLocalPoster(mediaPath, showBaseDir string) string {
 }
 
 // genericPosterAllowedInMediaDir 报告媒体目录里的目录级通用海报
-// （poster.jpg / folder.jpg）能否算给 mediaPath 这一条。三项同时成立才放行：
+// （poster.jpg / folder.jpg）能否算给 mediaPath 这一条。
 //
-//	a. 这条本身没有集号：分集的主图应是同名剧照或 <集名>-poster，而不是
-//	   整部作品的目录海报（否则一季 32 集全显示同一张）；
-//	b. 该目录里只有一部作品：下载站常把几十部片子平铺进一个目录，共用一张
-//	   poster.jpg 会让每个条目撞图；
-//	c. 那张图片是竖版（见 portraitPosterImage）。
+// 非分集条目：目录里只有一部作品才放行。判的是「作品」不是「文件个数」——
+// 同一部片的 1080p 与 2160p、cd1 与 cd2 是一个作品两个文件，按文件个数判会
+// 把它们误当成「平铺了多部片」，从而丢掉本该采用的 poster.jpg。
 //
-// b 判的是「作品」不是「文件个数」：同一部片的 1080p 与 2160p、cd1 与 cd2
-// 是一个作品两个文件，按文件个数判会把它们误当成「平铺了多部片」。
+// 分集条目：一季几十集的目录共用一张整剧海报会把每集摊平（真实库实测），
+// 所以只在「这个目录只装了一个视频文件」时放行 —— 里番/OVA 常见结构就是
+// 一部作品一个文件夹、只放一集，这种目录里 poster.jpg 的归属是明确的。
+//
+// 图片本身另需满足 nonLandscapePosterImage（不是横图，见 firstExistingPosterImage）。
 func genericPosterAllowedInMediaDir(mediaPath, mediaDir string) bool {
 	if season, episode := ParseEpisode(mediaPath); season > 0 || episode > 0 {
-		return false
+		return countMediaFilesInDir(mediaDir) <= 1
 	}
 	return countMediaWorksInDir(mediaDir) <= 1
 }
 
-// firstLocalPortraitPoster 在媒体目录（再退到剧根）里找任意一张竖版图，供
-// 「当前海报是远程地址」时优先改用本地图。它**不看作品身份**：只要图片是竖版
-// （宽/高 < 0.85）或者名字明确指向这条媒体就收。用来救那些被「作品身份判成
-// 多部」卡住的目录 —— 真实案例：同一部片的 .strm 带上字幕组后缀后归一化不相等，
-// countMediaWorksInDir 返回 2，firstLocalPoster 的目录级海报被挡掉，目录里明明
-// 躺着一张竖版 poster.jpg 却用不上。
+// firstLocalPortraitPoster 在媒体目录（再退到剧根）里找一张可用的本地图，供
+// 「当前海报是远程地址」时优先改用本地。它**不看作品身份**：只要图片不是横图
+// （见 nonLandscapePosterImage）或者名字明确指向这条媒体就收。用来救那些被
+// 「作品身份判成多部」卡住的目录 —— 真实案例：同一部片的 .strm 带上字幕组后缀后
+// 归一化不相等，countMediaWorksInDir 返回 2，firstLocalPoster 的目录级海报被
+// 挡掉，目录里明明躺着一张 poster.jpg 却用不上。
 //
 // 名字顺序：
 //  1. <stem>-poster / <stem>.poster（横竖都收，名字明确指向这条媒体）；
-//  2. poster / folder / movie / show（要求竖版；分集条目不参与媒体目录这一档，
-//     否则一季每集都会退化成同一张整剧海报）；
-//  3. <stem>-cover / <stem>.cover / <stem> / <stem>-thumb / <stem>.thumb（要求竖版）。
+//  2. poster / folder / movie / show（非横图；分集条目只有在目录里只装一个视频
+//     文件时才参与媒体目录这一档，否则一季每集都会退化成同一张整剧海报）；
+//  3. <stem>-cover / <stem>.cover / <stem> / <stem>-thumb / <stem>.thumb（非横图）。
 func firstLocalPortraitPoster(mediaPath, showBaseDir string) string {
 	mediaDir := filepath.Dir(mediaPath)
 	dirs := []string{mediaDir}
@@ -344,9 +345,12 @@ func firstLocalPortraitPoster(mediaPath, showBaseDir string) string {
 	if season, episode := ParseEpisode(mediaPath); season > 0 || episode > 0 {
 		episodic = true
 	}
+	// 分集条目只有在「目录里就一个视频」时才允许媒体目录的通用名海报，
+	// 否则一季几十集会全部退化成本季剧海报。
+	skipMediaDirGeneric := episodic && countMediaFilesInDir(mediaDir) > 1
 	generic := localPosterGenericCandidates()
 	for _, dir := range dirs {
-		if dir == mediaDir && episodic {
+		if dir == mediaDir && skipMediaDirGeneric {
 			continue
 		}
 		if img := firstExistingPosterImage(dir, false, generic...); img != "" {
@@ -365,8 +369,8 @@ func firstLocalPortraitPoster(mediaPath, showBaseDir string) string {
 // firstExistingPosterImage 在 dir 里按名字顺序找第一张可用海报。
 // explicit=true 时用于名字明确指向这条媒体的图（<stem>-poster / <stem>-thumb）：
 // 横版也接受，但要求能解码且不是占位小图；
-// explicit=false 时用于目录级通用名（poster.jpg / folder.jpg）：必须是竖版
-// （见 portraitPosterImage），否则横版截图/剧照会被当成海报。
+// explicit=false 时用于目录级通用名（poster.jpg / folder.jpg）：不能是横图
+// （见 nonLandscapePosterImage），否则横版截图/剧照会被当成海报。
 func firstExistingPosterImage(dir string, explicit bool, names ...string) string {
 	if dir == "" {
 		return ""
@@ -386,7 +390,7 @@ func firstExistingPosterImage(dir string, explicit bool, names ...string) string
 				}
 				continue
 			}
-			if portraitPosterImage(path) {
+			if nonLandscapePosterImage(path) {
 				return filepath.Clean(path)
 			}
 		}
@@ -754,14 +758,16 @@ func likelyPosterImage(path string) bool {
 	return cfg.Height >= cfg.Width
 }
 
-// maxGenericPosterAspect 是目录级通用海报（poster.jpg / folder.jpg）允许的最大
-// 宽高比（宽/高）。竖版海报通常 0.6–0.72；0.85 以上已接近方图或横图，
-// 多半是剧照/截图（真实案例里 2911x1636 的 thumb.jpg 就被当成了海报）。
-const maxGenericPosterAspect = 0.85
+// maxDirPosterAspect 是目录级通用海报（poster.jpg / folder.jpg）允许的最大
+// 宽高比（宽/高）。这里只拒绝「横图」：竖版海报通常 0.6–0.72，音乐库的
+// folder.jpg 是 200x200 方图（1.0），两者都是合法封面；1.2 以上基本是
+// 剧照/截图（真实案例里 2911x1636、1920x1080 的图都被当成过海报）。
+const maxDirPosterAspect = 1.2
 
-// portraitPosterImage 判定目录级通用名的图片能否当海报：必须是明显竖版。
+// nonLandscapePosterImage 判定目录级通用名的图片能否当海报：只要不是横图
+// （宽高比 < 1.2）就算数，竖版与方图都收。
 // 解不开的图片沿用历史行为视为可用，避免个别编码不支持时把整张海报丢掉。
-func portraitPosterImage(path string) bool {
+func nonLandscapePosterImage(path string) bool {
 	cfg, ok := posterImageConfig(path)
 	if !ok {
 		return true
@@ -769,7 +775,7 @@ func portraitPosterImage(path string) bool {
 	if cfg.Width < minPosterEdge || cfg.Height < minPosterEdge {
 		return false
 	}
-	return float64(cfg.Width)/float64(cfg.Height) < maxGenericPosterAspect
+	return float64(cfg.Width)/float64(cfg.Height) < maxDirPosterAspect
 }
 
 // explicitPosterImage 判定显式命名的海报（<stem>-poster.jpg 等）：

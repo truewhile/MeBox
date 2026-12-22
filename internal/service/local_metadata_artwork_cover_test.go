@@ -376,8 +376,8 @@ func TestLocalNfoPosterUnaffectedByRemoteFallback(t *testing.T) {
 	}
 }
 
-// 分集条目：远程 NFO 海报 + Season 目录里有一张整剧 poster.jpg。
-// 媒体目录这一档不参与兜底，避免一季每集都退化成同一张整剧海报。
+// 分集条目：远程 NFO 海报 + 目录里有多集、还有一张整剧 poster.jpg。
+// 多集的媒体目录这一档不参与兜底，避免一季每集都退化成同一张整剧海报。
 func TestRemoteNfoPosterNotFlattenedToSeasonDirPoster(t *testing.T) {
 	const remote = "https://vdownload.hembed.com/dead.jpg"
 	root := t.TempDir()
@@ -398,5 +398,71 @@ func TestRemoteNfoPosterNotFlattenedToSeasonDirPoster(t *testing.T) {
 	}
 	if local.PosterURL != remote {
 		t.Fatalf("PosterURL = %q，分集条目不应退化成本季的整剧海报（应保持 %q）", local.PosterURL, remote)
+	}
+}
+
+// 回归 1：分集条目，但目录里只装了这一个视频文件（里番常见：一部作品一个
+// 文件夹装一集）。不存在撞图，目录级 poster.jpg 应该用上。
+func TestFirstLocalPosterAllowsGenericPosterForSingleVideoEpisodeDir(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "人妻角色扮演咖啡廳 2 第1話.strm")
+	writeMediaStub(t, media)
+	poster := filepath.Join(dir, "poster.jpg")
+	writePosterJPEG(t, poster, 770, 1080)
+
+	if got := firstLocalPoster(media, ""); got != poster {
+		t.Fatalf("单文件的剧集目录应取 poster.jpg，实际 %q", got)
+	}
+}
+
+// 同一形状下远程 NFO 海报也要改用本地（与回归 1 配套）。
+func TestRemoteNfoPosterReplacedInSingleVideoEpisodeDir(t *testing.T) {
+	const remote = "https://vdownload.hembed.com/dead.jpg"
+	dir := t.TempDir()
+	media := filepath.Join(dir, "自宅警備員 (2019) 第1話.strm")
+	writeMediaStub(t, media)
+	writeFileContent(t, filepath.Join(dir, "自宅警備員 (2019) 第1話.nfo"),
+		`<?xml version="1.0" encoding="utf-8"?><episodedetails><title>第1話</title><thumb>`+remote+`</thumb></episodedetails>`)
+	poster := filepath.Join(dir, "poster.jpg")
+	writePosterJPEG(t, poster, 770, 1080)
+
+	local, err := ReadLocalMetadata(media, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local == nil {
+		t.Fatal("local metadata 为空")
+	}
+	if local.PosterURL != poster {
+		t.Fatalf("PosterURL = %q，单文件剧集目录应改用本地 %q", local.PosterURL, poster)
+	}
+}
+
+// 回归 2：目录级 poster.jpg 是方图（音乐库 folder.jpg 200x200）。
+// 方图不是横图，应当接受，不能退到单曲自己的图。
+func TestFirstLocalPosterAllowsSquareGenericPoster(t *testing.T) {
+	dir := t.TempDir()
+	track := filepath.Join(dir, "5mg - Adieu.flac")
+	if err := os.WriteFile(track, []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(dir, "folder.jpg")
+	writePosterJPEG(t, folder, 200, 200)
+	writePosterJPEG(t, filepath.Join(dir, "5mg - Adieu.jpg"), 640, 640)
+
+	if got := firstLocalPoster(track, ""); got != folder {
+		t.Fatalf("方图 folder.jpg 应被接受，实际 %q", got)
+	}
+}
+
+// 目录级海报是正横图（1920x1080）时仍然不用。
+func TestFirstLocalPosterRejectsWideGenericPoster(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "某电影.strm")
+	writeMediaStub(t, media)
+	writePosterJPEG(t, filepath.Join(dir, "poster.jpg"), 1920, 1080)
+
+	if got := firstLocalPoster(media, ""); got != "" {
+		t.Fatalf("1920x1080 横图不应作为目录级海报，实际 %q", got)
 	}
 }
