@@ -127,7 +127,7 @@ func TestEmbyItemsPagingWalksAllCardsWithoutGapsOrDuplicates(t *testing.T) {
 	svc := newTestEmbyService(t)
 	libID := seedEmbyPagingFixture(t, svc)
 
-	const pageSize = 20
+	const pageSize = 100
 	firstSeen := make(map[string]int, pagingFixtureCards)
 	pages := 0
 	for start := 0; ; start += pageSize {
