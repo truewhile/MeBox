@@ -721,8 +721,10 @@ func (e *EmbyService) itemPayload(ctx context.Context, m *model.Media, fav bool,
 	backdropTags := []string{}
 	primaryArtwork := e.mediaPrimaryArtwork(ctx, m)
 	backdropArtwork := e.mediaBackdropArtwork(ctx, m)
-	if primaryArtwork != "" {
-		imageTags["Primary"] = m.ID
+	// 主图标签用「内容指纹」而不是恒定条目 ID：海报文件换了客户端才会重拉。
+	primaryArtworkTag := mediaArtworkTag(m.ID, primaryArtwork)
+	if primaryArtwork != "" && primaryArtworkTag != "" {
+		imageTags["Primary"] = primaryArtworkTag
 	}
 	if backdropArtwork != "" {
 		backdropTags = append(backdropTags, m.ID+"-bd")
@@ -784,13 +786,16 @@ func (e *EmbyService) itemPayload(ctx context.Context, m *model.Media, fav bool,
 		},
 		"MediaSources": e.mediaSourcesForItem(ctx, m, true, false),
 	}
-	if primaryArtwork != "" {
-		item["PrimaryImageTag"] = m.ID
+	if primaryArtwork != "" && primaryArtworkTag != "" {
+		item["PrimaryImageTag"] = primaryArtworkTag
 	}
 	if seriesID != "" {
 		if sEntry, ok, _ := e.payloadSeriesEntry(ctx, seriesID); ok {
 			if sEntry.posterURL != "" {
-				item["SeriesPrimaryImageTag"] = embyVirtualImageTag(seriesID, embyVirtualPrimaryTagSuffix)
+				// 分集的 SeriesPrimaryImageTag 跟着剧海报走（本地文件时是内容指纹），
+				// 否则剧海报换了分集详情页会一直用旧图。
+				item["SeriesPrimaryImageTag"] = artworkContentTag(
+					embyVirtualImageTag(seriesID, embyVirtualPrimaryTagSuffix), sEntry.posterURL)
 			}
 			if len(backdropTags) == 0 && (sEntry.backdropURL != "" || sEntry.posterURL != "") {
 				item["ParentBackdropItemId"] = seriesID

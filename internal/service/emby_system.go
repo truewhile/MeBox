@@ -295,6 +295,30 @@ func libraryCoverTag(libraryID string, sources []string) string {
 	return libraryID + "-" + hex.EncodeToString(h.Sum(nil))[:8]
 }
 
+// LibraryPrimaryImageTag 返回媒体库主图的 ImageTag；没有封面时返回空串。
+//
+// /Views（libraryAsView）与 /Library/VirtualFolders（handler 的
+// embyVirtualFoldersHandler）必须给出同一个 tag，所以两处都调用这里：有拼图
+// 来源时用 libraryCoverTag（库 ID + 成员海报指纹），只有管理员自定义 cover_url
+// 时退化为库 ID，否则不广告主图。
+func (e *EmbyService) LibraryPrimaryImageTag(ctx context.Context, libraryID string) string {
+	libraryID = strings.TrimSpace(libraryID)
+	if e == nil || e.repo == nil || libraryID == "" {
+		return ""
+	}
+	sources, lib := LibraryCoverSourcesForLibrary(ctx, e.repo, libraryID)
+	if lib == nil {
+		return ""
+	}
+	if len(sources) > 0 {
+		return libraryCoverTag(lib.ID, sources)
+	}
+	if strings.TrimSpace(lib.CoverURL) != "" {
+		return lib.ID
+	}
+	return ""
+}
+
 func (e *EmbyService) libraryAsView(ctx context.Context, l *model.Library) map[string]any {
 	collectionType := "movies"
 	switch l.Type {
@@ -314,12 +338,8 @@ func (e *EmbyService) libraryAsView(ctx context.Context, l *model.Library) map[s
 	// 从 2×2 改成竖切）时 tag 会变，客户端才会丢缓存重新拉图；固定用库 ID
 	// 会让第三方客户端永远显示第一次缓存下来的封面。
 	imageTags := map[string]string{}
-	if sources, lib := LibraryCoverSourcesForLibrary(ctx, e.repo, l.ID); lib != nil {
-		if len(sources) > 0 {
-			imageTags["Primary"] = libraryCoverTag(l.ID, sources)
-		} else if strings.TrimSpace(lib.CoverURL) != "" {
-			imageTags["Primary"] = l.ID
-		}
+	if tag := e.LibraryPrimaryImageTag(ctx, l.ID); tag != "" {
+		imageTags["Primary"] = tag
 	}
 	return map[string]any{
 		"Id":                       l.ID,

@@ -4,8 +4,11 @@ func (e *EmbyService) seriesPayload(group embySeriesGroup) map[string]any {
 	e.rememberSeriesGroup(group)
 	imageTags := map[string]string{}
 	backdropTags := []string{}
-	if group.PosterURL != "" {
-		imageTags["Primary"] = embyVirtualImageTag(group.ID, embyVirtualPrimaryTagSuffix)
+	// 整部剧的主图可能就是剧根的竖版 poster.jpg，tag 要跟着那张图走：
+	// 本地文件时是内容指纹，换图客户端才会重拉。
+	primaryTag := seriesArtworkTag(group)
+	if group.PosterURL != "" && primaryTag != "" {
+		imageTags["Primary"] = primaryTag
 	}
 	if group.BackdropURL != "" || group.PosterURL != "" {
 		backdropTags = append(backdropTags, embyVirtualImageTag(group.ID, embyVirtualBackdropTagSuffix))
@@ -38,8 +41,8 @@ func (e *EmbyService) seriesPayload(group embySeriesGroup) map[string]any {
 		},
 		"UserData": emptyUserData(),
 	}
-	if group.PosterURL != "" {
-		item["PrimaryImageTag"] = embyVirtualImageTag(group.ID, embyVirtualPrimaryTagSuffix)
+	if group.PosterURL != "" && primaryTag != "" {
+		item["PrimaryImageTag"] = primaryTag
 	}
 	if premiered, ok := embyPremiereDate(group.ReleaseDate); ok {
 		item["PremiereDate"] = premiered
@@ -51,8 +54,11 @@ func (e *EmbyService) seasonPayload(season embySeasonGroup) map[string]any {
 	e.rememberSeasonGroup(season)
 	imageTags := map[string]string{}
 	backdropTags := []string{}
-	if season.Series.PosterURL != "" {
-		imageTags["Primary"] = embyVirtualImageTag(season.ID, embyVirtualPrimaryTagSuffix)
+	// 季的主图与所属剧共用同一张海报，tag 也跟着那张图（本地文件时是内容指纹）。
+	primaryTag := seasonArtworkTag(season)
+	seriesTag := seasonSeriesArtworkTag(season)
+	if season.Series.PosterURL != "" && primaryTag != "" {
+		imageTags["Primary"] = primaryTag
 	}
 	if season.Series.BackdropURL != "" || season.Series.PosterURL != "" {
 		backdropTags = append(backdropTags, embyVirtualImageTag(season.ID, embyVirtualBackdropTagSuffix))
@@ -74,9 +80,11 @@ func (e *EmbyService) seasonPayload(season embySeasonGroup) map[string]any {
 		"People":            []map[string]any{},
 		"UserData":          emptyUserData(),
 	}
-	if season.Series.PosterURL != "" {
-		item["PrimaryImageTag"] = embyVirtualImageTag(season.ID, embyVirtualPrimaryTagSuffix)
-		item["SeriesPrimaryImageTag"] = embyVirtualImageTag(season.Series.ID, embyVirtualPrimaryTagSuffix)
+	if season.Series.PosterURL != "" && primaryTag != "" {
+		item["PrimaryImageTag"] = primaryTag
+		if seriesTag != "" {
+			item["SeriesPrimaryImageTag"] = seriesTag
+		}
 	}
 	if season.Series.BackdropURL != "" || season.Series.PosterURL != "" {
 		item["ParentBackdropItemId"] = season.Series.ID
