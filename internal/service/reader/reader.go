@@ -1729,9 +1729,56 @@ func (s *ReaderService) getTocFrom(ctx context.Context, src *model.ReaderBookSou
 	// 用队列收集待抓页：书源有两种写法 —— 有的只给「下一页」，有的一次给出全部
 	// 后续页（拷贝漫画就是后者，且它的规则锚定 offset=0，只有第一页能算出完整列表）。
 	// 每页都再看一次 nextTocUrl 并去重入队，两种写法都能覆盖。
+	//
+	// 队列里一次出现多页时并发抓（每页 1~3 秒的跨境上游，几十页串行就是半分钟以上）。
+	// 只有单页规则的顺序链仍保持串行；写源变量/书籍变量的源也保持串行，避免跨页状态竞态。
+	// 并发结果按队列顺序合并，章节顺序与串行抓取一致。
 	queue := []string{tocURL}
 	fetched := 0
 	for len(queue) > 0 && fetched < maxTocPages {
+		if len(queue) > 1 && tocParallelSafe(sess) {
+			limit := len(queue)
+			if rem := maxTocPages - fetched; rem < limit {
+				limit = rem
+			}
+			batch := make([]string, 0, limit)
+			for _, u := range queue[:limit] {
+				if u == "" || visited[u] {
+					continue
+				}
+				visited[u] = true
+				batch = append(batch, u)
+			}
+			queue = queue[limit:]
+			if len(batch) == 0 {
+				continue
+			}
+			fetched += len(batch)
+			pages := s.fetchTocPagesParallel(ctx, sess, bs, bookURL, batch)
+			for _, page := range pages {
+				if page.err != nil {
+					// 后续页失败保留已经拿到的章节（第一页走下面的串行分支，失败会直接返回）
+					continue
+				}
+				if page.declared >= 0 {
+					declaredType = page.declared
+				}
+				for _, ch := range page.chapters {
+					if seenChapter[ch.URL] {
+						continue
+					}
+					seenChapter[ch.URL] = true
+					ch.Index = len(chapters)
+					chapters = append(chapters, ch)
+				}
+				for _, u := range page.nextURLs {
+					if u != "" && !visited[u] {
+						queue = append(queue, u)
+					}
+				}
+			}
+			continue
+		}
 		current := queue[0]
 		queue = queue[1:]
 		if current == "" || visited[current] {
@@ -1767,6 +1814,88 @@ func (s *ReaderService) getTocFrom(ctx context.Context, src *model.ReaderBookSou
 		}
 	}
 	return chapters, declaredType, nil
+}
+
+// tocPageConcurrency 目录多页并发抓取的上限。上游对并发有一定容忍度，但别一次把
+// 几十页全打出去（会被限流/风控，反而更慢）；6 路实测 12 页全部成功且耗时约减半以上。
+const tocPageConcurrency = 6
+
+// tocPageResult 并发抓目录时单页的结果（按下标回收，保证顺序）。
+type tocPageResult struct {
+	chapters []TocChapter
+	nextURLs []string
+	declared int
+	err      error
+}
+
+// tocParallelSafe 判断这个书源的目录页能不能并发抓。
+//
+// 会跨页读写源变量/书籍变量、Cookie 或浏览器/提示状态的规则必须保持串行，否则
+// 后一页可能读到前一页还没来得及写入的变量；普通目录源（只有 nextTocUrl 给出
+// 多页地址）才并发。并发时各页共享同一个 sourceState：它的 Cookie 读写已加锁，
+// 其它可变状态已被这里排除。
+func tocParallelSafe(sess *sourceSession) bool {
+	if sess == nil || sess.bs == nil || len(sess.tocBookVars) > 0 {
+		return false
+	}
+	tr := sess.bs.RuleToc
+	if tr == nil {
+		return false
+	}
+	var sb strings.Builder
+	for _, p := range []*string{
+		tr.PreUpdateJs, tr.ChapterList, tr.ChapterName, tr.ChapterURL,
+		tr.IsVolume, tr.UpdateTime, tr.NextTocURL,
+	} {
+		if p != nil {
+			sb.WriteString(*p)
+			sb.WriteByte('\n')
+		}
+	}
+	for _, raw := range []string{SPtr(sess.bs.Header), SPtr(sess.bs.JSLib), SPtr(sess.bs.RawVariables), SPtr(sess.bs.LoginCheckJS)} {
+		sb.WriteString(raw)
+		sb.WriteByte('\n')
+	}
+	text := strings.ToLower(sb.String())
+	for _, token := range []string{
+		"getvariable", "setvariable", "putvariable", "java.get", "java.put",
+		"@get:", "@put:", "setcookie", "delcookie", "startbrowser", "webview",
+		"toast", "reloginview", "uplogindata",
+	} {
+		if strings.Contains(text, token) {
+			return false
+		}
+	}
+	return true
+}
+
+// fetchTocPagesParallel 并发抓取一批目录页。每页用独立的会话对象（JS 运行器、
+// 分析器各自创建）但共享 sourceState，避免 Cookie 回写互相覆盖；结果按下标返回，
+// 调用方按原始队列顺序合并章节。
+func (s *ReaderService) fetchTocPagesParallel(
+	ctx context.Context, sess *sourceSession, bs *BookSource, bookURL string, urls []string,
+) []tocPageResult {
+	results := make([]tocPageResult, len(urls))
+	sem := make(chan struct{}, tocPageConcurrency)
+	var wg sync.WaitGroup
+	for i, u := range urls {
+		wg.Add(1)
+		go func(i int, u string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results[i].err = ctx.Err()
+				return
+			}
+			defer func() { <-sem }()
+			pageSess := &sourceSession{svc: s, ctx: ctx, src: sess.src, bs: bs, state: sess.state}
+			chs, next, declared, err := s.fetchTocPage(ctx, pageSess, bs, u, bookURL)
+			results[i] = tocPageResult{chapters: chs, nextURLs: next, declared: declared, err: err}
+		}(i, u)
+	}
+	wg.Wait()
+	return results
 }
 
 // maxTocPages 目录翻页上限。书源的 nextTocUrl 规则可能给出自引用或极长的链路

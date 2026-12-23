@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/truewhile/MeBox/internal/model"
 )
@@ -203,5 +206,72 @@ func TestGetTocNextTocUrlSelfReferenceStops(t *testing.T) {
 	}
 	if hits != 1 {
 		t.Fatalf("上游被请求 %d 次，自引用时应只请求 1 次", hits)
+	}
+}
+
+// TestGetTocParallelFetchesMultiNextPagesInOrder 第一页用 nextTocUrl 一次给出多个
+// 后续页时，后续页应并发抓取，并按队列顺序合并章节（目录顺序不能因并发乱掉）。
+func TestGetTocParallelFetchesMultiNextPagesInOrder(t *testing.T) {
+	var hits int32
+	var active int32
+	var maxActive int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		cur := atomic.AddInt32(&active, 1)
+		for {
+			old := atomic.LoadInt32(&maxActive)
+			if cur <= old || atomic.CompareAndSwapInt32(&maxActive, old, cur) {
+				break
+			}
+		}
+		defer atomic.AddInt32(&active, -1)
+
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		w.Header().Set("Content-Type", "application/json")
+		if offset == 0 {
+			_, _ = fmt.Fprint(w, `{"list":[{"name":"第1话","url":"/c/1"}]}`)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+		_, _ = fmt.Fprintf(w, `{"list":[{"name":"第%d话","url":"/c/%d"}]}`, offset/2+1, offset/2+1)
+	}))
+	defer srv.Close()
+
+	// 第一页一次列出全部后续页；后续页不再给下一页（避免重复入队干扰计数）
+	nextTocURL := `<js>list=[]; if(baseUrl.indexOf('offset=0')>=0){for(i=1;i<=4;i++){list.push(baseUrl.replace('offset=0','offset='+(i*2)))}}; list</js>`
+	header := ""
+	src := &model.ReaderBookSource{Name: "并发目录测试源", SourceURL: srv.URL}
+	bs := &BookSource{
+		BookSourceURL: srv.URL,
+		Header:        &header,
+		RuleToc: &TocRule{
+			ChapterList: strPtr("$.list[*]"),
+			ChapterName: strPtr("$.name"),
+			ChapterURL:  strPtr("$.url"),
+			NextTocURL:  strPtr(nextTocURL),
+		},
+	}
+
+	svc, _ := newLoginTestService(t)
+	chapters, _, err := svc.getTocFrom(t.Context(), src, bs, srv.URL+"/book/1", srv.URL+"/toc?offset=0&limit=1", nil)
+	if err != nil {
+		t.Fatalf("取目录失败: %v", err)
+	}
+	if len(chapters) != 5 {
+		t.Fatalf("章节数 = %d，期望 5", len(chapters))
+	}
+	for i, want := range []string{"第1话", "第2话", "第3话", "第4话", "第5话"} {
+		if chapters[i].Title != want {
+			t.Errorf("章节[%d] = %q，期望 %q（并发结果必须按页顺序合并）", i, chapters[i].Title, want)
+		}
+		if chapters[i].Index != i {
+			t.Errorf("章节[%d] 的 Index = %d，期望 %d", i, chapters[i].Index, i)
+		}
+	}
+	if got := atomic.LoadInt32(&hits); got != 5 {
+		t.Fatalf("上游请求次数 = %d，期望 5", got)
+	}
+	if got := atomic.LoadInt32(&maxActive); got < 2 {
+		t.Fatalf("最大并发 = %d，后续页没有并发抓取", got)
 	}
 }
