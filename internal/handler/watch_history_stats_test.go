@@ -51,12 +51,12 @@ func newHistoryStatsEnv(t *testing.T) (*gin.Engine, *service.Container, string) 
 }
 
 type historyStatsPayload struct {
-	Total         int64 `json:"total"`
-	Completed     int64 `json:"completed"`
-	InProgress    int64 `json:"in_progress"`
-	WatchedMs     int64 `json:"watched_ms"`
-	WatchedHours  float64 `json:"watched_hours"`
-	Daily         []struct {
+	Total        int64   `json:"total"`
+	Completed    int64   `json:"completed"`
+	InProgress   int64   `json:"in_progress"`
+	WatchedMs    int64   `json:"watched_ms"`
+	WatchedHours float64 `json:"watched_hours"`
+	Daily        []struct {
 		Day     string `json:"day"`
 		WatchMs int64  `json:"watch_ms"`
 		Plays   int64  `json:"plays"`
@@ -100,8 +100,12 @@ func TestHistoryStatsIncludesDailyAndTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	yesterday := time.Now().Add(-24 * time.Hour)
-	today := time.Now().Add(-time.Hour)
+	// 用「现在往前 1 分钟」与「再往前一天」构造两个不同的本地日。
+	// 直接用 now 与 now-24h 在 00:00–00:59 会双双落在同一本地日
+	// （例如 00:23 时，now-24h 是昨天 00:23、now-1h 是今天 23:23 的错觉，
+	// 实际两者都在「昨天」），导致每日统计只出一天而误报失败。
+	today := time.Now().Add(-time.Minute)
+	yesterday := today.AddDate(0, 0, -1)
 
 	rows := []struct {
 		media     *model.Media
