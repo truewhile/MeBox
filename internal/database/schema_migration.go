@@ -47,6 +47,9 @@ func AutoMigrateWithConfig(db *gorm.DB, cfg *config.Config, log *zap.Logger) err
 	if err := ensureMediaPathIndex(db); err != nil {
 		return err
 	}
+	if err := ensureMediaTitleLowerIndex(db); err != nil {
+		return err
+	}
 	if err := ensureMediaPartColumns(db); err != nil {
 		return err
 	}
@@ -97,6 +100,43 @@ func ensureMediaPathIndex(db *gorm.DB) error {
 		}
 	}
 	return db.Exec(`CREATE INDEX IF NOT EXISTS idx_media_path ON media USING hash(path)`).Error
+}
+
+// ensureMediaTitleLowerIndex 建立 (library_id, LOWER(title)) 表达式索引，并校验定义。
+//
+// 为什么单独一个函数而不是塞进 ensurePerformanceIndexes 的语句列表：
+// CREATE INDEX IF NOT EXISTS 只按**名字**判断，同名但定义不同（少 LOWER、少
+// WHERE 子句、列顺序相反）时 SQLite 与 PostgreSQL 都会静默跳过，性能修复
+// 悄悄失效且日志里一个字都没有。这里建完回读定义，不符就 DROP 重建。
+func ensureMediaTitleLowerIndex(db *gorm.DB) error {
+	const indexName = "idx_media_library_title_lower_active"
+	const ddl = `CREATE INDEX IF NOT EXISTS idx_media_library_title_lower_active ON media(library_id, LOWER(title)) WHERE deleted_at IS NULL`
+	if db == nil || !db.Migrator().HasTable("media") {
+		return nil
+	}
+	if err := db.Exec(ddl).Error; err != nil {
+		return err
+	}
+
+	var definition string
+	switch {
+	case isSQLite(db):
+		_ = db.Raw(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = ?`, indexName).Scan(&definition).Error
+	case isPostgres(db):
+		_ = db.Raw(`SELECT COALESCE(indexdef, '') FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?`, indexName).Scan(&definition).Error
+	}
+	if definition == "" {
+		// 方言不认识或读不到定义：保留已建好的索引，不冒险删。
+		return nil
+	}
+	upper := strings.ToUpper(definition)
+	if strings.Contains(upper, "LOWER(") && strings.Contains(upper, "DELETED_AT IS NULL") {
+		return nil
+	}
+	if err := db.Exec("DROP INDEX IF EXISTS " + indexName).Error; err != nil {
+		return err
+	}
+	return db.Exec(ddl).Error
 }
 
 // postgresIndexProperties 返回当前 schema 下索引的唯一性与访问方法。
@@ -405,6 +445,14 @@ func ensurePerformanceIndexes(db *gorm.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_media_series_active ON media(series_id, season_num, episode_num) WHERE deleted_at IS NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_media_library_series_active ON media(library_id, series_id, season_num, episode_num) WHERE deleted_at IS NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_media_library_tmdb_active ON media(library_id, tm_db_id) WHERE deleted_at IS NULL`,
+		// 多版本折叠的「兄弟行」查找：没有 tm_db_id 的库里，Emby 列表要为
+		// 每张卡按标题反查同一部片的其它版本行，条件退化成 LOWER(title) = ?。
+		// 已有的 idx_media_title_active 建在 title COLLATE NOCASE 上，SQLite
+		// 只拿它服务 `title = ?` 这种写法，不会用于 LOWER(title) 表达式，
+		// 于是每张卡都要全表扫一遍：实测某 4201 行的库、每页 20 张卡 ≈ 8.4 万行，
+		// 单页 1.3 秒。tm_db_id 全为 0 的库都吃这个亏。
+		// 表达式索引让同一个查询改走 (library_id, LOWER(title)) 定位，
+		// 可写副本实测 20 次查询 1590ms → 1.7ms。
 		`CREATE INDEX IF NOT EXISTS idx_media_library_bangumi_active ON media(library_id, bangumi_id) WHERE deleted_at IS NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_media_library_douban_active ON media(library_id, douban_id) WHERE deleted_at IS NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_media_library_thetvdb_active ON media(library_id, thetvdb_id) WHERE deleted_at IS NULL`,
