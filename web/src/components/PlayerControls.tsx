@@ -1130,7 +1130,7 @@ export function PlayerControls({
       >
         <div className={`${PLAYER_TRACK} ${theater ? 'h-[5px]' : ''} group-hover/seek:h-[5px]`}>
           <div
-            className={`${PLAYER_TRACK_FILL} bg-white/30`}
+            className={`${PLAYER_TRACK_FILL} bg-white/40`}
             style={{ width: `${bufferedRatio * 100}%` }}
           />
           <div
@@ -1328,11 +1328,11 @@ export function PlayerControls({
           >
             {muted || volume === 0 ? <VolumeX size={17} /> : <Volume2 size={17} />}
           </button>
-          <div className="hidden w-0 overflow-hidden transition-[width] duration-200 ease-out group-hover/volume:w-[76px] group-focus-within/volume:w-[76px] sm:block">
+          <div className="hidden w-[76px] sm:block">
             <div className="relative mx-1.5 flex h-4 w-16 items-center">
               <div className={`${PLAYER_TRACK} h-[3px]`}>
                 <div
-                  className={`${PLAYER_TRACK_FILL} bg-white`}
+                  className={`${PLAYER_TRACK_FILL} bg-rose-500`}
                   style={{ width: `${volumeRatio * 100}%` }}
                 />
               </div>

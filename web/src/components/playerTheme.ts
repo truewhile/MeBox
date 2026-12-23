@@ -98,5 +98,5 @@ export const PLAYER_RANGE_OVERLAY =
 
 /** 自绘的细轨道。悬停时整条轨道加粗，是 B 站进度条最直观的那点反馈。 */
 export const PLAYER_TRACK =
-  'pointer-events-none absolute inset-x-0 h-[3px] rounded-full bg-white/25 transition-[height] duration-150'
+  'pointer-events-none absolute inset-x-0 h-[3px] rounded-full bg-white/35 shadow-[0_0_0_1px_rgba(0,0,0,0.45)] transition-[height] duration-150'
 export const PLAYER_TRACK_FILL = 'pointer-events-none absolute inset-y-0 left-0 rounded-full'
