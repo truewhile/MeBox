@@ -253,7 +253,7 @@ body {
   box-shadow: 0 18px 50px var(--app-shadow) !important;
 }
 
-:root[data-theme='dark'] input,
+:root[data-theme='dark'] input:not([type='range']),
 :root[data-theme='dark'] select,
 :root[data-theme='dark'] textarea {
   color: var(--app-text) !important;
