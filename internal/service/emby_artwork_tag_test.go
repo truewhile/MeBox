@@ -54,7 +54,7 @@ func TestMediaItemPayloadPrimaryImageTagFollowsPosterFile(t *testing.T) {
 		t.Fatalf("create media: %v", err)
 	}
 
-	item := svc.itemPayload(t.Context(), &media, false, 0, false)
+	item := svc.itemPayload(t.Context(), &media, false, 0, false, true)
 	tags, _ := item["ImageTags"].(map[string]string)
 	if !hasContentFingerprint(tags["Primary"], media.ID) {
 		t.Fatalf("ImageTags.Primary = %q, want %q + content fingerprint", tags["Primary"], media.ID)
@@ -64,7 +64,7 @@ func TestMediaItemPayloadPrimaryImageTagFollowsPosterFile(t *testing.T) {
 	}
 
 	// 同一张图连续两次 → 相同（客户端缓存有效）。
-	again := svc.itemPayload(t.Context(), &media, false, 0, false)
+	again := svc.itemPayload(t.Context(), &media, false, 0, false, true)
 	if got := again["PrimaryImageTag"]; got != tags["Primary"] {
 		t.Fatalf("tag is not stable: %v != %q", got, tags["Primary"])
 	}
@@ -83,7 +83,7 @@ func TestMediaItemPayloadOmitsPrimaryImageTagWithoutPoster(t *testing.T) {
 		t.Fatalf("create media: %v", err)
 	}
 
-	item := svc.itemPayload(t.Context(), &media, false, 0, false)
+	item := svc.itemPayload(t.Context(), &media, false, 0, false, true)
 	if tags, ok := item["ImageTags"].(map[string]string); ok {
 		if primary, exists := tags["Primary"]; exists {
 			t.Fatalf("item without artwork must not advertise ImageTags.Primary, got %q", primary)
@@ -108,7 +108,7 @@ func TestImageInfosTagMatchesItemPayload(t *testing.T) {
 		t.Fatalf("create media: %v", err)
 	}
 
-	item := svc.itemPayload(t.Context(), &media, false, 0, false)
+	item := svc.itemPayload(t.Context(), &media, false, 0, false, true)
 	want, _ := item["ImageTags"].(map[string]string)["Primary"]
 	infos := svc.ImageInfos(t.Context(), media.ID)
 	if len(infos) == 0 {
@@ -186,7 +186,7 @@ func TestEpisodeSeriesPrimaryImageTagFollowsSeriesPoster(t *testing.T) {
 		t.Fatalf("create episode: %v", err)
 	}
 
-	item := svc.itemPayload(t.Context(), &episode, false, 0, false)
+	item := svc.itemPayload(t.Context(), &episode, false, 0, false, true)
 	tag, _ := item["SeriesPrimaryImageTag"].(string)
 	if !hasContentFingerprint(tag, series.ID) {
 		t.Fatalf("SeriesPrimaryImageTag = %q, want %q + content fingerprint", tag, series.ID)
@@ -293,8 +293,8 @@ func TestArtworkTagStableThenChangesAfterReplacement(t *testing.T) {
 	poster := writeCoverTestImage(t, filepath.Join(t.TempDir(), "movie", "poster.jpg"), 1000, 1500)
 	media := newTaggedMedia(t, svc, lib, "tag-replace-1", poster)
 
-	first := svc.itemPayload(t.Context(), &media, false, 0, false)["PrimaryImageTag"]
-	second := svc.itemPayload(t.Context(), &media, false, 0, false)["PrimaryImageTag"]
+	first := svc.itemPayload(t.Context(), &media, false, 0, false, true)["PrimaryImageTag"]
+	second := svc.itemPayload(t.Context(), &media, false, 0, false, true)["PrimaryImageTag"]
 	if first != second {
 		t.Fatalf("tag must be stable for an unchanged file: %v != %v", first, second)
 	}
@@ -305,18 +305,18 @@ func TestArtworkTagStableThenChangesAfterReplacement(t *testing.T) {
 		t.Fatalf("chtimes: %v", err)
 	}
 	resetArtworkTagCache()
-	replaced := svc.itemPayload(t.Context(), &media, false, 0, false)["PrimaryImageTag"]
+	replaced := svc.itemPayload(t.Context(), &media, false, 0, false, true)["PrimaryImageTag"]
 	if replaced == first {
 		t.Fatalf("tag must change after the poster file was replaced, still %v", replaced)
 	}
 
 	// 换过图之后依然稳定：指纹由内容决定，不是随机值。
-	again := svc.itemPayload(t.Context(), &media, false, 0, false)["PrimaryImageTag"]
+	again := svc.itemPayload(t.Context(), &media, false, 0, false, true)["PrimaryImageTag"]
 	if again != replaced {
 		t.Fatalf("tag must be stable after replacement: %v != %v", again, replaced)
 	}
 	resetArtworkTagCache()
-	recomputed := svc.itemPayload(t.Context(), &media, false, 0, false)["PrimaryImageTag"]
+	recomputed := svc.itemPayload(t.Context(), &media, false, 0, false, true)["PrimaryImageTag"]
 	if recomputed != replaced {
 		t.Fatalf("tag must be derived from the file, cache reset changed it: %v != %v", recomputed, replaced)
 	}
@@ -334,17 +334,17 @@ func TestArtworkTagHotPathReusesCache(t *testing.T) {
 	poster := writeCoverTestImage(t, filepath.Join(t.TempDir(), "movie", "poster.jpg"), 1000, 1500)
 	media := newTaggedMedia(t, svc, lib, "tag-cache-1", poster)
 
-	first := svc.itemPayload(t.Context(), &media, false, 0, false)["PrimaryImageTag"]
+	first := svc.itemPayload(t.Context(), &media, false, 0, false, true)["PrimaryImageTag"]
 	bumped := time.Now().Add(time.Minute)
 	if err := os.Chtimes(poster, bumped, bumped); err != nil {
 		t.Fatalf("chtimes: %v", err)
 	}
-	cached := svc.itemPayload(t.Context(), &media, false, 0, false)["PrimaryImageTag"]
+	cached := svc.itemPayload(t.Context(), &media, false, 0, false, true)["PrimaryImageTag"]
 	if cached != first {
 		t.Fatalf("hot path must reuse the cached fingerprint, got %v want %v", cached, first)
 	}
 	resetArtworkTagCache()
-	fresh := svc.itemPayload(t.Context(), &media, false, 0, false)["PrimaryImageTag"]
+	fresh := svc.itemPayload(t.Context(), &media, false, 0, false, true)["PrimaryImageTag"]
 	if fresh == first {
 		t.Fatalf("after the cache window the new mtime must change the tag, still %v", fresh)
 	}
@@ -360,11 +360,11 @@ func TestArtworkTagFallsBackToIDWithoutLocalFile(t *testing.T) {
 		t.Fatalf("create library: %v", err)
 	}
 	remote := newTaggedMedia(t, svc, lib, "tag-remote-poster", "https://example.com/poster.jpg")
-	if got := svc.itemPayload(t.Context(), &remote, false, 0, false)["PrimaryImageTag"]; got != remote.ID {
+	if got := svc.itemPayload(t.Context(), &remote, false, 0, false, true)["PrimaryImageTag"]; got != remote.ID {
 		t.Fatalf("remote poster tag = %v, want entry ID %q", got, remote.ID)
 	}
 	missing := newTaggedMedia(t, svc, lib, "tag-missing-poster", filepath.Join(t.TempDir(), "gone", "poster.jpg"))
-	if got := svc.itemPayload(t.Context(), &missing, false, 0, false)["PrimaryImageTag"]; got != missing.ID {
+	if got := svc.itemPayload(t.Context(), &missing, false, 0, false, true)["PrimaryImageTag"]; got != missing.ID {
 		t.Fatalf("missing local poster tag = %v, want entry ID %q", got, missing.ID)
 	}
 }

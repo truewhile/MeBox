@@ -64,7 +64,7 @@ func TestItemPayloadPeopleUsesPersonStore(t *testing.T) {
 	svc.SetPersonQuery(NewPersonQueryService(&config.Config{}, zap.NewNop(), svc.repo))
 	media := seedPersonMedia(t, svc)
 
-	payload := svc.itemPayload(t.Context(), media, false, 0, true)
+	payload := svc.itemPayload(t.Context(), media, false, 0, true, true)
 	people, ok := payload["People"].([]model.EmbyPerson)
 	if !ok {
 		t.Fatalf("People 类型 = %T, want []model.EmbyPerson", payload["People"])

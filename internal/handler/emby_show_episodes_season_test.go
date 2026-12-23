@@ -271,7 +271,7 @@ func TestEmbyShowEpisodesFoldedDuplicateKeepsTotalsConsistent(t *testing.T) {
 	router, secret, seriesID := embySeriesRouter(t, foldedDuplicateSeriesRows())
 	seasonID := fetchSeasonID(t, router, secret, seriesID, 1)
 
-	items, total := fetchEpisodeItems(t, router, secret, "/Shows/"+seriesID+"/Episodes?SeasonId="+seasonID)
+	items, total := fetchEpisodeItems(t, router, secret, "/Shows/"+seriesID+"/Episodes?SeasonId="+seasonID+"&Fields=MediaSources")
 	if total != len(items) {
 		t.Fatalf("TotalRecordCount = %d but %d items returned, want them equal", total, len(items))
 	}
@@ -295,7 +295,7 @@ func TestEmbyShowEpisodesFoldedDuplicateKeepsTotalsConsistent(t *testing.T) {
 // until it has TotalRecordCount items could never finish loading the season.
 func TestEmbyShowEpisodesPagingAdvances(t *testing.T) {
 	router, secret, seriesID := embySeriesRouter(t, foldedDuplicateSeriesRows())
-	base := "/Shows/" + seriesID + "/Episodes?Season=1"
+	base := "/Shows/" + seriesID + "/Episodes?Season=1&Fields=MediaSources"
 
 	first, total := fetchEpisodeIDs(t, router, secret, base+"&StartIndex=0&Limit=1")
 	if total != 2 || len(first) != 1 {
@@ -344,7 +344,7 @@ func TestEmbyShowEpisodesKeepsHalfEpisodeVisible(t *testing.T) {
 		},
 	})
 
-	items, total := fetchEpisodeItems(t, router, secret, "/Shows/"+seriesID+"/Episodes?Season=1")
+	items, total := fetchEpisodeItems(t, router, secret, "/Shows/"+seriesID+"/Episodes?Season=1&Fields=MediaSources")
 	if total != 3 || len(items) != 3 {
 		t.Fatalf("TotalRecordCount = %d, items = %d, want 3/3", total, len(items))
 	}

@@ -219,7 +219,7 @@ func TestEmbyItemsDoNotExposeTokenInEmbeddedCloudPath(t *testing.T) {
 		Emby: service.NewEmbyService(&config.Config{}, zap.NewNop(), repos),
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/emby/Users/user-1/Items?IncludeItemTypes=Movie&Recursive=true&Limit=5&X-Emby-Token="+token, nil)
+	req := httptest.NewRequest(http.MethodGet, "/emby/Users/user-1/Items?IncludeItemTypes=Movie&Recursive=true&Limit=5&Fields=MediaSources&X-Emby-Token="+token, nil)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 

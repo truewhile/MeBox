@@ -2,6 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -147,4 +151,23 @@ func (e *EmbyService) hiddenLibraryIDs(ctx context.Context, visibility MediaVisi
 		}
 	}
 	return ids
+}
+
+// mediaVisibilityScopeKey 把「解析后的可见性」压成一个短指纹，供跨请求共享的
+// 缓存拼进 key。
+//
+// 为什么必须进 key：折叠顺序表是用「带可见性过滤的查询」建出来的，但缓存 key
+// 若只含 UserID，管理员关掉 NSFW / 改允许库之后 key 不变，旧顺序表会被继续复用，
+// 表现为「关掉 NSFW 却还能看到」。可见性一变，指纹就变，旧表自然不再命中。
+func mediaVisibilityScopeKey(v MediaVisibility) string {
+	allowed := append([]string(nil), v.AllowedLibraryIDs...)
+	hidden := append([]string(nil), v.HiddenLibraryIDs...)
+	sort.Strings(allowed)
+	sort.Strings(hidden)
+	sum := sha256.Sum256([]byte(strings.Join([]string{
+		strconv.FormatBool(v.IncludeNSFW),
+		strings.Join(allowed, ","),
+		strings.Join(hidden, ","),
+	}, "|")))
+	return hex.EncodeToString(sum[:8])
 }

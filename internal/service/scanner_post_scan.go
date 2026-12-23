@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"gorm.io/gorm"
 	"time"
 
 	"go.uber.org/zap"
@@ -10,6 +11,12 @@ import (
 )
 
 func (s *ScannerService) invalidateMediaCache(ctx context.Context) {
+	// 扫描入库/删除后同样丢弃折叠顺序表。
+	var db *gorm.DB
+	if s != nil && s.repo != nil {
+		db = s.repo.DB
+	}
+	invalidateCollapseIndex(db)
 	if s != nil && s.cache != nil {
 		s.cache.DeletePrefix(ctx, "media:")
 		s.cache.DeletePrefix(ctx, "stats:")

@@ -2,12 +2,9 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"strings"
 	"time"
-
-	"gorm.io/gorm"
 
 	"github.com/truewhile/MeBox/internal/model"
 	"github.com/truewhile/MeBox/internal/repository"
@@ -72,10 +69,6 @@ func (e *EmbyService) mediaItems(ctx context.Context, p ItemsParams) (map[string
 		q = e.filterEpisodeItems(ctx, q)
 	}
 
-	var total int64
-	if err := q.Count(&total).Error; err != nil {
-		return nil, err
-	}
 	desc := !strings.EqualFold(firstCSVValue(p.SortOrder), "Ascending")
 	order := mediaReleaseOrderSQL(true)
 	orderIncludesDirection := true
@@ -107,29 +100,57 @@ func (e *EmbyService) mediaItems(ctx context.Context, p ItemsParams) (map[string
 	// YAMBY / Infuse 这类每页 20 条的客户端翻到一百多条就再没有下一页。
 	// 这里改成「按批补取、边折叠边判断是否够本页」，总数也按卡片口径统计。
 	collapseVersions := e.shouldCollapseMediaVersions(ctx, p)
+	var total int64
 	var rows []model.Media
 	if collapseVersions {
-		collapsed, exhausted, err := e.collapseMediaVersionPage(ctx, q, order, p.StartIndex, p.Limit, int(total))
-		if err != nil {
-			return nil, err
-		}
-		if exhausted {
-			// 行已经取到底，折叠结果本身就是总数，不必再单独计数。
-			total = int64(len(collapsed))
-		} else {
-			// 本页没取到底：折叠后的卡片数与行数不同，必须单独数一遍，
-			// 客户端靠 TotalRecordCount 判断什么时候停止翻页。
-			counted, err := e.collapsedMediaVersionCount(ctx, q, order)
+		// 折叠结果按「卡片顺序表」缓存，key 不含 StartIndex / Limit：
+		// 同一库、同一排序下所有分页共享同一份顺序表，翻页只做切片，
+		// 不再每页重扫全库。某 4201 行的库（3127 张卡）实测：
+		// 每页现算约 1.5 秒 → 命中缓存后为个位数毫秒。
+		// 可见性指纹进 key：NSFW 开关 / 允许库一变，旧顺序表立即失效。
+		// mediaVisibility 自带 30 秒缓存，这里不额外打库。
+		visKey := mediaVisibilityScopeKey(e.mediaVisibility(ctx, p.UserID))
+		indexKey := e.collapseIndexKey(p, order, visKey)
+		// 命中时不必 Count：total 只在「构建顺序表」时当 rawTotal 用，
+		// 命中后立刻被 len(ids) 覆盖，白跑一次全库计数（实测每页 1–5 ms）。
+		ids, hit := e.loadCollapseIndexCached(ctx, indexKey)
+		if !hit {
+			if err := q.Count(&total).Error; err != nil {
+				return nil, err
+			}
+			built, err := e.collapseIndexFor(ctx, q, order, int(total), indexKey, p.ParentID)
 			if err != nil {
 				return nil, err
 			}
-			total = int64(counted)
+			ids = built
 		}
-		rows = pageSlice(collapsed, p.StartIndex, p.Limit)
-	} else if err := q.Order(order).Offset(p.StartIndex).Limit(p.Limit).Find(&rows).Error; err != nil {
-		return nil, err
+		total = int64(len(ids))
+		start := p.StartIndex
+		if start < 0 {
+			start = 0
+		}
+		if start > len(ids) {
+			start = len(ids)
+		}
+		end := start + p.Limit
+		if p.Limit <= 0 || end > len(ids) {
+			end = len(ids)
+		}
+		var err error
+		rows, err = e.mediaByIDsInOrder(ctx, ids[start:end])
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if err := q.Count(&total).Error; err != nil {
+			return nil, err
+		}
+		if err := q.Order(order).Offset(p.StartIndex).Limit(p.Limit).Find(&rows).Error; err != nil {
+			return nil, err
+		}
 	}
-	items, err := e.payloadsForMedia(ctx, rows, p.UserID)
+	// 走顺序表分支时 rows 已经是折叠后的代表行，再折叠一遍是纯浪费。
+	items, err := e.payloadsForMediaRows(ctx, rows, p.UserID, embyWantsMediaSources(p.Fields), collapseVersions)
 	if err != nil {
 		return nil, err
 	}
@@ -184,18 +205,27 @@ func (e *EmbyService) episodeItems(ctx context.Context, rows []model.Media, p It
 	// 客户端会认为还有一条没取到，反复请求下一页 —— 分集列表就会一直加载不出来。
 	rows = e.collapseMediaVersionRows(ctx, rows)
 	total := len(rows)
-	items, err := e.payloadsForMedia(ctx, pageSlice(rows, p.StartIndex, p.Limit), p.UserID)
+	items, err := e.payloadsForMedia(ctx, pageSlice(rows, p.StartIndex, p.Limit), p.UserID, embyWantsMediaSources(p.Fields))
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": p.StartIndex}, nil
 }
 
-func (e *EmbyService) payloadsForMedia(ctx context.Context, rows []model.Media, userID string) ([]map[string]any, error) {
+func (e *EmbyService) payloadsForMedia(ctx context.Context, rows []model.Media, userID string, includeMediaSources bool) ([]map[string]any, error) {
+	return e.payloadsForMediaRows(ctx, rows, userID, includeMediaSources, false)
+}
+
+// payloadsForMediaRows 是 payloadsForMedia 的实现。alreadyCollapsed 为 true 时
+// 跳过内部折叠：入参已按同一份顺序表取回，组内早就是每键一行，
+// 再折叠一遍只是重复算 mediaVersionKey（每页 20 次、每次十余条正则）。
+func (e *EmbyService) payloadsForMediaRows(ctx context.Context, rows []model.Media, userID string, includeMediaSources, alreadyCollapsed bool) ([]map[string]any, error) {
 	// 请求级缓存：库类型与 series 标题整页只查一次，消除逐条目 N+1。
 	ctx = e.withPayloadCache(ctx)
 	e.prefetchPayloadCache(ctx, rows)
-	rows = e.collapseMediaVersionRows(ctx, rows)
+	if !alreadyCollapsed {
+		rows = e.collapseMediaVersionRows(ctx, rows)
+	}
 	userFavs := map[string]bool{}
 	userPos := map[string]int64{}
 	if userID != "" && len(rows) > 0 {
@@ -224,13 +254,25 @@ func (e *EmbyService) payloadsForMedia(ctx context.Context, rows []model.Media, 
 
 	items := make([]map[string]any, 0, len(rows))
 	for _, m := range rows {
-		items = append(items, e.itemPayload(ctx, &m, userFavs[m.ID], userPos[m.ID], false))
+		items = append(items, e.itemPayload(ctx, &m, userFavs[m.ID], userPos[m.ID], false, includeMediaSources))
 	}
 	return items, nil
 }
 
 func (e *EmbyService) shouldCollapseMediaVersions(ctx context.Context, p ItemsParams) bool {
-	if containsItemType(p.IncludeItemTypes, "Series") || containsItemType(p.IncludeItemTypes, "Season") {
+	// 只有「纯系列/季」请求才不折叠。
+	//
+	// 折叠只作用于 media 行，Series/Season 由别的分支处理，不会混进这里。
+	// 原先只要参数里出现 Series 就直接返回 false，于是同一个库在
+	// `IncludeItemTypes=Movie,Series,Audio,Video`（某 PC 客户端就是这样）的请求下
+	// 退化成按行数分页：某 4201 行的库、每页 47 张要 490 ms；
+	// 而 `IncludeItemTypes=Movie` 请求走折叠只要 6 ms。两者卡片口径也不一致。
+	hasSeries := containsItemType(p.IncludeItemTypes, "Series")
+	hasMovie := containsItemType(p.IncludeItemTypes, "Movie")
+	if containsItemType(p.IncludeItemTypes, "Season") {
+		return false
+	}
+	if hasSeries && !hasMovie {
 		return false
 	}
 	if containsItemType(p.IncludeItemTypes, "Episode") && !containsItemType(p.IncludeItemTypes, "Movie") {
@@ -273,90 +315,6 @@ func (e *EmbyService) mergeCollapsedMediaRow(ctx context.Context, cards *[]model
 	indexByKey[key] = len(*cards)
 	*cards = append(*cards, *row)
 }
-
-// collapseMediaVersionPage 从排序头部开始分批取行并就地折叠，直到凑满
-// start+limit 张卡片为止；返回折叠后的完整顺序列表（由调用方切片）以及
-// 「符合条件的行是否已经取到底」。
-//
-// 折叠率取决于数据本身（同一部片有几个版本），固定倍数猜窗口必然在深翻时
-// 失效。这里按批推进、批大小指数放大，硬上限是 rawTotal（未折叠的行数），
-// 所以最深的一页最多也就是把结果扫一遍，不会退化成无上限的全表读取。
-func (e *EmbyService) collapseMediaVersionPage(ctx context.Context, q *gorm.DB, order string, start, limit, rawTotal int) ([]model.Media, bool, error) {
-	if rawTotal <= 0 {
-		return nil, true, nil
-	}
-	need := start + limit
-	if limit <= 0 {
-		// limit<=0 表示整列都要，上限就是未折叠的行数。
-		need = rawTotal
-	}
-	if need < 0 {
-		need = 0
-	}
-	capacity := minInt(need, rawTotal)
-	batch := maxInt(need*2, maxInt(limit, 200))
-	if batch > rawTotal {
-		batch = rawTotal
-	}
-	cards := make([]model.Media, 0, capacity)
-	indexByKey := make(map[string]int, capacity)
-	fetched := 0
-	for {
-		var rows []model.Media
-		if err := q.Session(&gorm.Session{}).Order(order).Offset(fetched).Limit(batch).Find(&rows).Error; err != nil {
-			return nil, false, err
-		}
-		for i := range rows {
-			e.mergeCollapsedMediaRow(ctx, &cards, indexByKey, &rows[i])
-		}
-		fetched += len(rows)
-		if len(rows) < batch || fetched >= rawTotal {
-			return cards, true, nil
-		}
-		if len(cards) >= need {
-			return cards, false, nil
-		}
-		// 还不够本页：窗口翻倍再取，但不超过剩余行数。
-		batch *= 2
-		if rest := rawTotal - fetched; batch > rest {
-			batch = rest
-		}
-	}
-}
-
-// collapsedMediaVersionCount 数折叠后的卡片数。折叠键由 mediaVersionKey 在
-// Go 侧算（含库合并、特典目录判定），SQL 里没法 GROUP BY 出来，所以只取组键
-// 用得上的列分批扫一遍，不把整行读进内存。
-func (e *EmbyService) collapsedMediaVersionCount(ctx context.Context, q *gorm.DB, order string) (int, error) {
-	const batchSize = 1000
-	keys := make(map[string]struct{}, batchSize)
-	fetched := 0
-	for {
-		var rows []model.Media
-		err := q.Session(&gorm.Session{}).
-			Select("media.id, media.library_id, media.title, media.original_name, media.year, media.season_num, media.episode_num, media.episode_fraction, media.path, media.tm_db_id, media.bangumi_id").
-			Order(order).
-			Offset(fetched).
-			Limit(batchSize).
-			Find(&rows).Error
-		if err != nil {
-			return 0, err
-		}
-		for i := range rows {
-			key := e.mediaVersionKey(ctx, &rows[i])
-			if key == "" {
-				// 没有折叠键的行各自算一张卡，与 mergeCollapsedMediaRow 一致。
-				key = fmt.Sprintf("\x00row:%d", fetched+i)
-			}
-			keys[key] = struct{}{}
-		}
-		fetched += len(rows)
-		if len(rows) < batchSize {
-			return len(keys), nil
-		}
-	}
-}
-
 func (e *EmbyService) seriesItemsForLibrary(ctx context.Context, libraryID string, p ItemsParams) (map[string]any, error) {
 	cacheKey := e.embyItemsCacheKey("series-items-v1", p)
 	var cached embyItemsCacheValue

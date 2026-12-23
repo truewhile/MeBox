@@ -49,8 +49,49 @@ func (e *EmbyService) embyItemsCacheKey(kind string, p ItemsParams) string {
 		strconv.Itoa(p.StartIndex),
 		strconv.Itoa(p.Limit),
 		formatSeasonIndexCacheKeyPart(p.SeasonIndex),
+		// Fields 决定列表是否生成 MediaSources（重字段）。同一组其余参数下，
+		// 「点名要」与「没点名」是两种不同响应体，必须分开缓存，否则会互相污染：
+		// 先来的全量响应会把后来的精简响应挤掉，反之则让客户端拿不到片源。
+		strconv.FormatBool(embyWantsMediaSources(p.Fields)),
 	}, "|")))
 	return "media:emby:" + hex.EncodeToString(sum[:])
+}
+
+// embyItemsScopeKey 归一化「会影响结果集内容」的维度，供跨分页共享的缓存使用
+// （典型是折叠顺序表）。与 embyItemsCacheKey 的唯一区别是刻意不含
+// StartIndex / Limit：同一次浏览的每一页只有这两个参数不同，其余维度
+// 一旦不同就是另一个结果集，绝不能共用同一份缓存。
+//
+// extra 用来补充调用方特有条件（例如已经算好的 ORDER BY 串）。
+func embyItemsScopeKey(kind string, p ItemsParams, extra ...string) string {
+	includeTypes := append([]string(nil), p.IncludeItemTypes...)
+	filters := append([]string(nil), p.Filters...)
+	ids := append([]string(nil), p.IDs...)
+	sort.Strings(includeTypes)
+	sort.Strings(filters)
+	sort.Strings(ids)
+	parts := []string{
+		kind,
+		p.UserID,
+		p.ParentID,
+		strings.Join(ids, ","),
+		p.SearchTerm,
+		strings.Join(includeTypes, ","),
+		strings.Join(filters, ","),
+		strconv.FormatBool(p.Recursive),
+		p.SortBy,
+		p.SortOrder,
+		formatSeasonIndexCacheKeyPart(p.SeasonIndex),
+	}
+	parts = append(parts, extra...)
+	// 每段带长度前缀：否则 SearchTerm="a|b" 与「SearchTerm=a + 另一个维度=b」
+	// 会拼出同一串，产生 key 撞车（缓存串味）。
+	framed := make([]string, 0, len(parts))
+	for _, part := range parts {
+		framed = append(framed, strconv.Itoa(len(part))+":"+part)
+	}
+	sum := sha256.Sum256([]byte(strings.Join(framed, "|")))
+	return hex.EncodeToString(sum[:])
 }
 
 // formatSeasonIndexCacheKeyPart keeps "no season filter" distinct from "season 0"
