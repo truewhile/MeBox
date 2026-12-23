@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/xml"
 	"errors"
 	"os"
@@ -16,10 +17,17 @@ func ReadLocalMetadata(mediaPath, libraryRoot string, seriesLike bool) (*LocalMe
 	}
 	doc, path, err := findMovieNFO(mediaPath, libraryRoot)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return metadataFromArtwork(mediaPath, "", libraryRoot), nil
+		// 坏 NFO（非法字符、编码错误）与「没有 NFO」对扫描器应当等价：
+		// 两种情况都退到纯 artwork 扫描，至少把同目录的海报捡回来。
+		// 早先非 ErrNotExist 的错误直接向上抛，导致一条坏 NFO 让整条媒体
+		// 连标题、简介、封面全部丢失（2026-12-23 实测 84 个目录受影响）。
+		if !errors.Is(err, os.ErrNotExist) {
+			if meta := metadataFromArtwork(mediaPath, "", libraryRoot); meta != nil {
+				return meta, nil
+			}
+			return nil, nil
 		}
-		return nil, err
+		return metadataFromArtwork(mediaPath, "", libraryRoot), nil
 	}
 	meta := metadataFromDoc(doc, filepath.Dir(path), false)
 	mergeArtworkMetadata(meta, mediaPath, filepath.Dir(path), libraryRoot)
@@ -145,6 +153,15 @@ func decodePartialNFO(body []byte) (*nfoDocument, bool, error) {
 	if err == nil {
 		return &doc, false, nil
 	}
+	// 刮削器常把 URL 里的 & 原样写进 <cover>/<thumb>/<poster>，
+	// 而 XML 要求写成 &amp;。这类文件会让整份 NFO 解析失败，
+	// 连带让这条媒体丢掉标题、简介和本地海报——清洗后重试一次即可救回。
+	if sanitized := sanitizeBareAmpersands(body); !bytes.Equal(sanitized, body) {
+		var retry nfoDocument
+		if retryErr := xml.Unmarshal(sanitized, &retry); retryErr == nil {
+			return &retry, false, nil
+		}
+	}
 	if !isLikelyTruncatedXMLError(err) {
 		// A real parse error unrelated to truncation: don't trust partial fields.
 		return nil, false, err
@@ -156,6 +173,53 @@ func decodePartialNFO(body []byte) (*nfoDocument, bool, error) {
 		return nil, false, err
 	}
 	return &doc, true, nil
+}
+
+// sanitizeBareAmpersands 把没写成实体的 & 转成 &amp;，其余字节原样保留。
+// 只处理 & 这一个字符，不重排、不删内容，因此改动极小且可预期。
+func sanitizeBareAmpersands(body []byte) []byte {
+	if bytes.IndexByte(body, '&') < 0 {
+		return body
+	}
+	out := make([]byte, 0, len(body)+32)
+	for i := 0; i < len(body); i++ {
+		if body[i] != '&' {
+			out = append(out, body[i])
+			continue
+		}
+		if isXMLEntityStart(body[i:]) {
+			out = append(out, '&')
+			continue
+		}
+		out = append(out, '&', 'a', 'm', 'p', ';')
+	}
+	return out
+}
+
+// isXMLEntityStart 判断 b（以 & 开头）后面是否已经是合法实体引用。
+func isXMLEntityStart(b []byte) bool {
+	for _, name := range []string{"amp;", "lt;", "gt;", "quot;", "apos;"} {
+		if bytes.HasPrefix(b[1:], []byte(name)) {
+			return true
+		}
+	}
+	// 数字字符引用：&#123; 或 &#x1F;
+	if len(b) > 2 && b[1] == '#' {
+		limit := len(b)
+		if limit > 12 {
+			limit = 12
+		}
+		for i := 2; i < limit; i++ {
+			if b[i] == ';' {
+				return true
+			}
+			if !(b[i] >= '0' && b[i] <= '9') && !(b[i] >= 'a' && b[i] <= 'f') &&
+				!(b[i] >= 'A' && b[i] <= 'F') && b[i] != 'x' && b[i] != 'X' {
+				return false
+			}
+		}
+	}
+	return false
 }
 
 func isLikelyTruncatedXMLError(err error) bool {
