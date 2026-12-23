@@ -416,15 +416,40 @@ func firstAdultLooseImage(dir, kind string) string {
 	return ""
 }
 
-func isRejectedPosterName(name string) bool {
-	name = strings.ToLower(name)
-	rejected := []string{
-		"actor", "actors", "actress", "cast", "avatar", "portrait", "person",
-		"sample", "screenshot", "screen", "still", "scene", "extrafanart", "extrathumb",
-		"fanart", "backdrop", "background", "landscape", "banner", "clearlogo", "clearart", "logo", "disc",
+// rejectedPosterTokens 是「本身没有识别性」的通用图片名：光盘面图、剧照、
+// 背景图、演员肖像等。这类文件单独当海报没有任何意义。
+//
+// 已知取舍：片名与通用词同形时仍会被拒（例如片名本身就叫 portrait 的作品）。要区分「演员肖像 portrait.jpg」和「片名叫 Portrait」只能靠上下文，
+// 这里选择保留原有意图——宁可少选一张图，也不要把人物肖像当成封面。
+var rejectedPosterTokens = map[string]struct{}{
+	"actor": {}, "actors": {}, "actress": {}, "cast": {}, "avatar": {},
+	"portrait": {}, "person": {}, "sample": {}, "screenshot": {}, "screen": {},
+	"still": {}, "scene": {}, "extrafanart": {}, "extrathumb": {},
+	"fanart": {}, "backdrop": {}, "background": {}, "landscape": {},
+	"banner": {}, "clearlogo": {}, "clearart": {}, "logo": {}, "disc": {},
+}
+
+// isPosterNameSeparator 把文件名切成词：空白、常见连接符与各类括号。
+// 全角括号与中文标点也要切，否则「（fanart）」会被当成一个整词。
+func isPosterNameSeparator(r rune) bool {
+	switch r {
+	case ' ', '\t', '\u00a0', '-', '_', '.', '/', '\\', ',', ';',
+		'[', ']', '(', ')', '{', '}',
+		'（', '）', '【', '】', '［', '］', '《', '》', '「', '」', '『', '』', '，', '、', '·':
+		return true
 	}
-	for _, token := range rejected {
-		if strings.Contains(name, token) {
+	return false
+}
+
+// isRejectedPosterName 判断候选名是不是无识别性的通用图片名。
+//
+// 必须按分隔符切词后逐词比较，不能用 strings.Contains：子串匹配会把
+// discology、castleton、personaish、stillwaterish、scenery plays
+// 这类片名一起拒掉（2026-12-23 实测 8 例），表现是
+// 「磁盘上明明有 <stem>-poster.png，扫描却选不中，poster_url 留空或退回远程死链」。
+func isRejectedPosterName(name string) bool {
+	for _, token := range strings.FieldsFunc(strings.ToLower(name), isPosterNameSeparator) {
+		if _, rejected := rejectedPosterTokens[token]; rejected {
 			return true
 		}
 	}
