@@ -2,9 +2,12 @@ package service
 
 import (
 	"context"
+	"sort"
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/truewhile/MeBox/internal/model"
 )
 
 // WarmupEmbyCaches 在后台预热 Emby 兼容层的冷启动开销。
@@ -13,18 +16,16 @@ import (
 //
 //	/Views           约 2.5 s     ← 客户端打开 App 第一屏就要
 //	/Items/Counts    约 1.0 s
+//	/Persons         约 0.57 s
 //	首屏 Latest      约 0.45 s
 //	首次进库         1.5–2.4 s    ← 建折叠顺序表
 //
-// 热起来之后这些都在 5–30 ms。用户不该为「进程刚起」付这几秒，所以启动后在
-// 后台按「最可能被先打开」的顺序跑一遍：先 Views / Counts，再各库首屏。
+// 热起来之后这些都在 5–30 ms。用户不该为「进程刚起」付这几秒。
 //
-// 设计约束：
-//   - 全部串行执行，避免与用户请求抢 CPU；每个库之间让出 50 ms。
-//   - 用独立的超时 context，与任何请求无关；单步失败只记日志不中断。
-//   - 用户多于 3 个时只预热前 3 个（多为管理员账号，其余靠懒加载）。
+// 调用方必须用 helper.Go 起协程（带 recover）：这里是纯后台优化，
+// 任何一处 panic 都不该带崩进程。
 func (c *Container) WarmupEmbyCaches(ctx context.Context) {
-	if c == nil || c.Emby == nil || c.Repo == nil {
+	if c == nil || c.Emby == nil || c.Repo == nil || c.Repo.User == nil || c.Repo.Library == nil {
 		return
 	}
 	log := c.Log
@@ -33,7 +34,7 @@ func (c *Container) WarmupEmbyCaches(ctx context.Context) {
 	}
 	started := time.Now()
 
-	users, err := c.Repo.User.List(ctx)
+	allUsers, err := c.Repo.User.List(ctx)
 	if err != nil {
 		log.Warn("warmup: list users failed", zap.Error(err))
 		return
@@ -43,57 +44,107 @@ func (c *Container) WarmupEmbyCaches(ctx context.Context) {
 		log.Warn("warmup: list libraries failed", zap.Error(err))
 	}
 
-	const maxUsers = 3
+	// 只预热「还在用」的账号：停用、已过期的账号预热没有意义。
+	// 排序偏好管理端 + 最近登录 —— User.List 是按创建时间倒序的，
+	// 直接取前几个会拿到最新的测试号，而管理员通常是最早创建的那个。
+	users := make([]model.User, 0, len(allUsers))
+	now := time.Now()
+	for _, u := range allUsers {
+		if !u.IsActive {
+			continue
+		}
+		if u.ExpiredAt != nil && u.ExpiredAt.Before(now) {
+			continue
+		}
+		users = append(users, u)
+	}
+	sort.SliceStable(users, func(i, j int) bool {
+		ai, aj := users[i].Role == "admin", users[j].Role == "admin"
+		if ai != aj {
+			return ai
+		}
+		if users[i].LastLoginAt != nil && users[j].LastLoginAt != nil {
+			return users[i].LastLoginAt.After(*users[j].LastLoginAt)
+		}
+		return users[i].LastLoginAt != nil
+	})
+	const maxUsers = 2
 	if len(users) > maxUsers {
 		users = users[:maxUsers]
 	}
+	if len(users) == 0 {
+		log.Info("warmup: no active user, skipped")
+		return
+	}
 
-	// ① 客户端打开 App 就要的两个接口
-	for _, u := range users {
+	failed := 0
+	okSteps := 0
+	warm := func(label string, fn func() error) {
 		if ctx.Err() != nil {
 			return
 		}
-		if _, err := c.Emby.Views(ctx, u.ID); err != nil {
-			log.Warn("warmup: views failed", zap.String("user", u.ID), zap.Error(err))
+		if err := fn(); err != nil {
+			failed++
+			log.Warn("warmup step failed", zap.String("step", label), zap.Error(err))
+			return
 		}
-		if _, err := c.Emby.ItemCounts(ctx, u.ID); err != nil {
-			log.Warn("warmup: item counts failed", zap.String("user", u.ID), zap.Error(err))
-		}
+		okSteps++
 	}
 
-	// ② 各库首屏：两种最常见的请求形态，分别覆盖「混合类型」与「单一 Movie」
-	//    —— 它们对应不同的折叠顺序表 scope，各要建一份。
-	shapes := [][]string{
+	// ① 客户端打开 App 就要的三个接口
+	for _, u := range users {
+		uid := u.ID
+		warm("views", func() error { _, err := c.Emby.Views(ctx, uid); return err })
+		warm("counts", func() error { _, err := c.Emby.ItemCounts(ctx, uid); return err })
+	}
+	warm("persons", func() error { _, err := c.Emby.Persons(ctx, "", 0, 20); return err })
+
+	// ② 各库首屏。
+	//
+	// 只跑一种请求形态：折叠顺序表的 key 现在只含「解析后的 ORDER BY」，
+	// `{Movie,Series,Audio,Video}` 与 `{Movie}` 在同一个库上解析出的 WHERE/ORDER
+	// 相同，跑两遍只会得到同一份结果（复核时实测确认），平白多扫一遍全库。
+	// 类型集合仍进 key，所以选客户端最常用的混合形态。
+	// 客户端实际发来的类型集合有两种常见写法（带 / 不带 Audio）。
+	// 它们在同一个库上解析出的 WHERE/ORDER 相同，但类型集合本身进 key，
+	// 因此各要一份，否则其中一种客户端永远命中不了。
+	typeSets := [][]string{
 		{"Movie", "Series", "Audio", "Video"},
-		{"Movie"},
+		{"Movie", "Series", "Video"},
 	}
 	for _, lib := range libraries {
 		if ctx.Err() != nil {
-			return
+			break
 		}
+		if !lib.Enabled {
+			continue
+		}
+		libID, libName := lib.ID, lib.Name
+		sets := typeSets
 		for _, u := range users {
-			for _, types := range shapes {
-				params := ItemsParams{
-					UserID:           u.ID,
-					ParentID:         lib.ID,
-					Recursive:        true,
-					Limit:            20,
-					IncludeItemTypes: types,
-					SortBy:           "DateCreated",
-					SortOrder:        "Descending",
-				}
-				if _, err := c.Emby.Items(ctx, params); err != nil {
-					log.Warn("warmup: items failed",
-						zap.String("library", lib.Name), zap.Error(err))
-				}
+			uid := u.ID
+			for _, types := range sets {
+				typesCopy := types
+				warm("items:"+libName, func() error {
+					_, err := c.Emby.Items(ctx, ItemsParams{
+						UserID:           uid,
+						ParentID:         libID,
+						Recursive:        true,
+						Limit:            20,
+						IncludeItemTypes: typesCopy,
+						SortBy:           "DateCreated",
+						SortOrder:        "Descending",
+					})
+					return err
+				})
 			}
-			if _, err := c.Emby.LatestItems(ctx, u.ID, lib.ID, 20); err != nil {
-				log.Warn("warmup: latest failed", zap.String("library", lib.Name), zap.Error(err))
-			}
+			warm("latest:"+libName, func() error {
+				_, err := c.Emby.LatestItems(ctx, uid, libID, 20)
+				return err
+			})
 		}
 		select {
 		case <-ctx.Done():
-			return
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
@@ -101,5 +152,7 @@ func (c *Container) WarmupEmbyCaches(ctx context.Context) {
 	log.Info("emby list caches warmed",
 		zap.Int("users", len(users)),
 		zap.Int("libraries", len(libraries)),
+		zap.Int("ok_steps", okSteps),
+		zap.Int("failed_steps", failed),
 		zap.Duration("cost", time.Since(started)))
 }

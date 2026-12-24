@@ -170,9 +170,15 @@ func (a *application) start() error {
 
 	// 后台预热 Emby 列表缓存：冷启动时 /Views 约 2.5 s、/Items/Counts 约 1 s、
 	// 首次进库还要建折叠顺序表 1.5–2.4 s；热起来只要 5–30 ms。
-	// 与请求无关，独立超时，失败只记日志。
-	go func() {
-		warmCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	// 用 helper.Go（带 recover）：后台优化不该成为新的崩溃面。
+	// 超时上下文从服务自身派生，进程关闭时预热随即停止，不会在日志文件关掉后
+	// 继续写盘把文件重建出来。
+	helper.Go(a.logger, "services.embyWarmup", func() {
+		base := a.services.Context()
+		if base == nil {
+			base = context.Background()
+		}
+		warmCtx, cancel := context.WithTimeout(base, 3*time.Minute)
 		defer cancel()
 		select {
 		case <-warmCtx.Done():
@@ -180,7 +186,7 @@ func (a *application) start() error {
 		case <-time.After(500 * time.Millisecond):
 		}
 		a.services.WarmupEmbyCaches(warmCtx)
-	}()
+	})
 
 	go func() {
 		scheme := "http"
