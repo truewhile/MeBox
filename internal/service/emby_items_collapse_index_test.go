@@ -1,6 +1,10 @@
 package service
 
-import "testing"
+import (
+	"strconv"
+	"testing"
+	"time"
+)
 
 // TestCollapseIndexKeySeparatesResultSets 守住折叠顺序表的缓存边界。
 //
@@ -111,5 +115,50 @@ func TestInvalidateCollapseIndexClearsStore(t *testing.T) {
 	invalidateCollapseIndex(nil)
 	if _, ok := cachedCollapseIndex("k-test"); ok {
 		t.Fatal("invalidateCollapseIndex 之后仍然命中，缓存没有清掉")
+	}
+}
+
+// TestRememberCollapseIndexEvictsOldestOnly 守住内存容量的淘汰策略。
+//
+// 原实现超限时整表丢弃：客户端一边翻页一边搜索很容易把条目顶满，
+// 一次清空连正在浏览的库也清掉，下一个请求又得重建（虽然能从库里读回，
+// 但内存命中的收益就没了）。改为「先清过期、再淘汰最旧的一条」。
+func TestRememberCollapseIndexEvictsOldestOnly(t *testing.T) {
+	invalidateCollapseIndex(nil)
+	t.Cleanup(func() { invalidateCollapseIndex(nil) })
+
+	for i := 0; i < collapsedIndexStoreLimit; i++ {
+		key := "fill-" + strconv.Itoa(i)
+		rememberCollapseIndex(key, []string{"m"})
+		if entry, ok := cachedCollapseIndex(key); !ok || len(entry.IDs) != 1 {
+			t.Fatalf("第 %d 条没写进去", i)
+		}
+	}
+	// 写入时间是微秒级、彼此几乎相同，直接比 Built 会有并列。这里把两条的
+	// 时间戳显式拉开，让「淘汰最旧」可判定。
+	// 注意必须仍在 TTL 内（2 分钟），否则会被「过期清理」先删掉，
+	// 那测的就不是「淘汰最旧」这条路径了。
+	collapsedIndexStore.mu.Lock()
+	if entry, ok := collapsedIndexStore.items["fill-0"]; ok {
+		entry.Built = time.Now().Add(-90 * time.Second)
+		collapsedIndexStore.items["fill-0"] = entry
+	}
+	if entry, ok := collapsedIndexStore.items["fill-1"]; ok {
+		entry.Built = time.Now().Add(-60 * time.Second)
+		collapsedIndexStore.items["fill-1"] = entry
+	}
+	collapsedIndexStore.mu.Unlock()
+
+	// 超限一条：最旧的应当被淘汰，其余保留。
+	rememberCollapseIndex("overflow", []string{"m"})
+
+	if _, ok := cachedCollapseIndex("fill-0"); ok {
+		t.Fatal("最旧的一条应当被淘汰")
+	}
+	if _, ok := cachedCollapseIndex("fill-1"); !ok {
+		t.Fatal("除最旧一条外的条目不应被清掉（不能整表丢弃）")
+	}
+	if _, ok := cachedCollapseIndex("overflow"); !ok {
+		t.Fatal("新写入的条目应当在缓存里")
 	}
 }

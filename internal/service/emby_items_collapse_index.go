@@ -28,7 +28,8 @@ var collapsedIndexStore = struct {
 }{items: make(map[string]collapsedIndex)}
 
 const (
-	// collapsedIndexStoreLimit 是缓存条目数上限，超过整体丢弃。
+	// collapsedIndexStoreLimit 是缓存条目数上限：超限时先清过期，再淘汰最旧的一条
+	// （原先整表丢弃，会把正在浏览的库一起清掉，造成重建抖动）。
 	//
 	// 一条的大小取决于该库的卡片数：3127 张卡约 206 KB，
 	// 小库几十 KB。实际只会缓存「正在浏览的库 + 正在用的排序」，
@@ -41,6 +42,9 @@ const (
 	// collapsedIndexTTL 与媒体列表缓存同量级。太长会让新入库的条目迟迟
 	// 不出现，太短则每次都要重扫全库。
 	collapsedIndexTTL = 2 * time.Minute
+	// collapsedIndexBuildTimeout 是单次「现扫全库建表」的上限。
+	// 构建与调用方的取消解耦，给足时间；超过它说明库异常大，交给下次请求重试。
+	collapsedIndexBuildTimeout = 60 * time.Second
 )
 
 // collapseIndexKey 用「结果集维度」做 key：同一次浏览的每一页只有
@@ -83,10 +87,31 @@ func rememberCollapseIndex(key string, ids []string) {
 	}
 	collapsedIndexStore.mu.Lock()
 	defer collapsedIndexStore.mu.Unlock()
-	if len(collapsedIndexStore.items) >= collapsedIndexStoreLimit {
-		collapsedIndexStore.items = make(map[string]collapsedIndex)
+	now := time.Now()
+	// 先把过期的清掉，腾出真实可用的容量。
+	for k, entry := range collapsedIndexStore.items {
+		if now.Sub(entry.Built) > collapsedIndexTTL {
+			delete(collapsedIndexStore.items, k)
+		}
 	}
-	collapsedIndexStore.items[key] = collapsedIndex{IDs: ids, Built: time.Now()}
+	// 仍然超限就淘汰「最久没重建」的那一条。
+	//
+	// 原先是整表丢弃：客户端一边翻页一边搜索时很容易把条目顶满，
+	// 一次清空连正在浏览的库也清掉了，下个请求又得重建（有落库兜底，但会抖）。
+	// 逐条淘汰把这个抖动限制在「最旧的那一条」。
+	if len(collapsedIndexStore.items) >= collapsedIndexStoreLimit {
+		oldestKey := ""
+		var oldestAt time.Time
+		for k, entry := range collapsedIndexStore.items {
+			if oldestKey == "" || entry.Built.Before(oldestAt) {
+				oldestKey, oldestAt = k, entry.Built
+			}
+		}
+		if oldestKey != "" {
+			delete(collapsedIndexStore.items, oldestKey)
+		}
+	}
+	collapsedIndexStore.items[key] = collapsedIndex{IDs: ids, Built: now}
 }
 
 // collapsedIndexGeneration 在每次失效时自增。
@@ -354,6 +379,17 @@ func (e *EmbyService) collapseIndexFor(ctx context.Context, q *gorm.DB, order st
 		return ids, nil
 	}
 	value, err, _ := e.collapseIndexFlight.Do(key, func() (any, error) {
+		// 构建用「脱离调用方取消」的 ctx：singleflight 会把这一个结果交给所有等待者，
+		// 若沿用第一个调用方的 ctx，客户端一中途断开，其他等待者会一起收到
+		// context canceled（并发实测能复现）。这里给构建自己一个上限。
+		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), collapsedIndexBuildTimeout)
+		defer cancel()
+		ctx := buildCtx
+		// q 是用调用方 ctx 建的，必须重绑：否则构建里的 SQL 仍受调用方取消失控，
+		// singleflight 的其他等待者会被一起中断（并发实测能复现 context canceled）。
+		if q != nil {
+			q = q.WithContext(buildCtx)
+		}
 		if entry, ok := cachedCollapseIndex(key); ok {
 			return entry.IDs, nil
 		}
