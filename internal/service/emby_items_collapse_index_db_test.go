@@ -3,6 +3,7 @@ package service
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"go.uber.org/zap"
@@ -70,5 +71,49 @@ func TestCollapseIndexPersistsAcrossRestart(t *testing.T) {
 	purgeCollapseIndexDB(ctx, db)
 	if _, ok := svc.loadCollapseIndex(ctx, "scope-restart"); ok {
 		t.Fatal("purge 之后仍然读到了顺序表")
+	}
+}
+
+// TestPurgeCollapseIndexDBBeforeKeepsNewerRows 守住清理的水位线。
+//
+// 清理是去抖的：失效发生 3 秒后才真正执行。这 3 秒里完成的构建属于新数据，
+// 必须保留——曾经因为整表 DELETE，把刚建好的顺序表连同旧的一起清空，
+// 之后每个请求都要重扫全库（落库形同虚设）。
+func TestPurgeCollapseIndexDBBeforeKeepsNewerRows(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "mebox.db")), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sqlDB, derr := db.DB(); derr == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := db.AutoMigrate(&model.EmbyCollapseIndex{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	ctx := t.Context()
+
+	oldBuilt := time.Now().Add(-time.Hour)
+	newBuilt := time.Now()
+	mustCreate := func(scope string, built time.Time) {
+		if err := db.Create(&model.EmbyCollapseIndex{
+			ScopeKey: scope, Position: 0, MediaID: "m-" + scope, LibraryID: "lib", BuiltAt: built,
+		}).Error; err != nil {
+			t.Fatalf("create %s: %v", scope, err)
+		}
+	}
+	mustCreate("stale", oldBuilt)
+	mustCreate("fresh", newBuilt)
+
+	// 水位线取「失效时刻」：stale 在建表之前就存在，fresh 是窗口内新建的。
+	purgeCollapseIndexDBBefore(ctx, db, oldBuilt.Add(time.Minute))
+
+	var remaining []model.EmbyCollapseIndex
+	if err := db.Find(&remaining).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 1 || remaining[0].ScopeKey != "fresh" {
+		t.Fatalf("水位线清理结果不对：%#v", remaining)
 	}
 }

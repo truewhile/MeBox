@@ -52,7 +52,15 @@ const (
 func (e *EmbyService) collapseIndexKey(p ItemsParams, order, visibilityKey string) string {
 	// visibilityKey 必须一起进 key：顺序表是带可见性过滤建出来的，
 	// 只按 UserID 做 key 会让「关掉 NSFW 后仍看得到」这类问题长期存在。
-	return embyItemsScopeKey("collapse-index-v3", p, order, "vis:"+visibilityKey)
+	//
+	// 原始 SortBy / SortOrder 不进 key：它们已经决定性地推出了 order 串，
+	// 两个不同的写法（DateCreated / DateCreated,SortName）解析出同一个 ORDER BY
+	// 时结果集完全相同。留着原始串只会让「按同一顺序但写法不同」的请求各建一份，
+	// 也让预热几乎永远命中不了真实客户端请求。
+	scoped := p
+	scoped.SortBy = ""
+	scoped.SortOrder = ""
+	return embyItemsScopeKey("collapse-index-v4", scoped, order, "vis:"+visibilityKey)
 }
 
 func cachedCollapseIndex(key string) (collapsedIndex, bool) {
@@ -121,12 +129,14 @@ func scheduleCollapseIndexPurge(db *gorm.DB) {
 	if collapsePurge.pending != nil {
 		return
 	}
+	// 记下失效时刻：只清这之前建的表，窗口内新建的必须保留。
+	cutoff := time.Now()
 	collapsePurge.pending = time.AfterFunc(collapsePurgeDelay, func() {
 		collapsePurge.mu.Lock()
 		collapsePurge.pending = nil
 		collapsePurge.mu.Unlock()
 		// 用独立 context：这里已经脱离请求，取消的信号不该让清理失败。
-		purgeCollapseIndexDB(context.Background(), db)
+		purgeCollapseIndexDBBefore(context.Background(), db, cutoff)
 	})
 }
 
@@ -169,10 +179,6 @@ func (e *EmbyService) saveCollapseIndex(ctx context.Context, key, libraryID stri
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	db := e.repo.DB.WithContext(writeCtx)
-	if err := db.Where("scope_key = ?", key).Delete(&model.EmbyCollapseIndex{}).Error; err != nil {
-		e.logWarn("collapse index delete failed", zap.String("scope", key[:12]), zap.Error(err))
-		return
-	}
 	built := time.Now()
 	rows := make([]model.EmbyCollapseIndex, 0, len(ids))
 	for i, id := range ids {
@@ -184,7 +190,14 @@ func (e *EmbyService) saveCollapseIndex(ctx context.Context, key, libraryID stri
 			BuiltAt:   built,
 		})
 	}
-	if err := db.CreateInBatches(rows, collapsedIndexDBBatch).Error; err != nil {
+	// 先删同 scope 再插，两步放进同一事务：否则中途失败会留下「半套行」，
+	// 列表按残缺顺序表分页会直接少卡，直到内存 TTL 或下次重建。
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("scope_key = ?", key).Delete(&model.EmbyCollapseIndex{}).Error; err != nil {
+			return err
+		}
+		return tx.CreateInBatches(rows, collapsedIndexDBBatch).Error
+	}); err != nil {
 		e.logWarn("collapse index persist failed",
 			zap.String("scope", key[:12]), zap.Int("rows", len(rows)), zap.Error(err))
 		return
@@ -201,6 +214,21 @@ func purgeCollapseIndexDB(ctx context.Context, db *gorm.DB) {
 	}
 	_ = db.WithContext(ctx).
 		Session(&gorm.Session{AllowGlobalUpdate: true}).
+		Delete(&model.EmbyCollapseIndex{}).Error
+}
+
+// purgeCollapseIndexDBBefore 只删除 cutoff 之前建的行。
+//
+// 清理是去抖的（见 scheduleCollapseIndexPurge）：从「失效发生」到「真正执行」
+// 之间有 3 秒窗口，期间已完成的构建是新数据，不能一起删——否则刚建好的顺序表
+// 会被自己的清理动作清空，之后每个请求都要重扫全库（实测出现过整表被清空、
+// 落库形同虚设）。用 built_at 做水位线即可精确区分。
+func purgeCollapseIndexDBBefore(ctx context.Context, db *gorm.DB, cutoff time.Time) {
+	if db == nil {
+		return
+	}
+	_ = db.WithContext(ctx).
+		Where("built_at <= ?", cutoff).
 		Delete(&model.EmbyCollapseIndex{}).Error
 }
 
@@ -343,6 +371,7 @@ func (e *EmbyService) collapseIndexFor(ctx context.Context, q *gorm.DB, order st
 		cleared := time.Since(started)
 		// 构建期间库变了：这次结果只服务当前请求，不写回缓存/数据库。
 		if collapsedIndexGeneration.Load() != generation {
+
 			e.logWarn("collapse index discarded (library changed during build)",
 				zap.String("library", libraryID), zap.Int("cards", len(ids)))
 			return ids, nil

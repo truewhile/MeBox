@@ -66,10 +66,6 @@ func TestCollapseIndexKeySeparatesResultSets(t *testing.T) {
 	p.IDs = []string{"a", "b"}
 	cases["IDs"] = p
 
-	p = base
-	p.SortBy = "Rating"
-	cases["SortBy"] = p
-
 	season := 2
 	p = base
 	p.SeasonIndex = &season
@@ -81,13 +77,23 @@ func TestCollapseIndexKeySeparatesResultSets(t *testing.T) {
 		}
 	}
 
-	// 3. 可见性不同必须换 key：NSFW 开关 / 允许库一变，旧顺序表就不能再命中，
+	// 3. 原始 SortBy / SortOrder 不进 key：它们已确定性推出 ORDER BY 串，
+	//    写法不同但解析结果相同的请求必须共用一份顺序表（否则每条请求都各建一份，
+	//    预热也永远命中不了真实请求）。真正不同的是 ORDER BY 本身，见第 4 条。
+	sameOrder := base
+	sameOrder.SortBy = "DateCreated,SortName"
+	sameOrder.SortOrder = "Descending"
+	if got := svc.collapseIndexKey(sameOrder, order, "vis-a"); got != k {
+		t.Fatalf("同一 ORDER BY 的不同 SortBy 写法应当共用 key：%s vs %s", got, k)
+	}
+
+	// 4. 可见性不同必须换 key：NSFW 开关 / 允许库一变，旧顺序表就不能再命中，
 	//    否则「关掉 NSFW 还能看到」会一直存在（复核发现的 P0）。
 	if got := svc.collapseIndexKey(base, order, "vis-b"); got == k {
 		t.Fatal("可见性不同却复用了同一个 key，会导致权限收回后仍看得到旧内容")
 	}
 
-	// 4. ORDER BY 串不同也必须换 key（同一库换排序）
+	// 5. ORDER BY 串不同也必须换 key（同一库换排序）
 	if got := svc.collapseIndexKey(base, "rating DESC, media.id DESC", "vis-a"); got == k {
 		t.Fatal("换排序却复用了同一个 key")
 	}
