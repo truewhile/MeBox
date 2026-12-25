@@ -50,7 +50,7 @@ func (e *EmbyService) NextUp(ctx context.Context, userID, seriesID string, limit
 	}
 	// Bug 3 fix: use payloadsForMedia which attaches the request-scoped payload
 	// cache (withPayloadCache + prefetchPayloadCache) to avoid N+1 DB queries.
-	items, err := e.payloadsForMedia(ctx, rows, userID)
+	items, err := e.payloadsForMedia(ctx, rows, userID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +79,7 @@ func (e *EmbyService) nextUpForSeries(ctx context.Context, userID, seriesID stri
 	if err != nil {
 		return nil, err
 	}
-	items, err := e.payloadsForMedia(ctx, rows, userID)
+	items, err := e.payloadsForMedia(ctx, rows, userID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +269,7 @@ func (e *EmbyService) SimilarItems(ctx context.Context, mediaID, userID string, 
 	rows = primaryRows
 	// Bug 3 fix: use payloadsForMedia which attaches the request-scoped payload
 	// cache (withPayloadCache + prefetchPayloadCache) to avoid N+1 DB queries.
-	items, err := e.payloadsForMedia(ctx, rows, userID)
+	items, err := e.payloadsForMedia(ctx, rows, userID, true)
 	if err != nil {
 		return nil, err
 	}

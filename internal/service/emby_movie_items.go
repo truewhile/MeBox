@@ -17,6 +17,12 @@ import (
 // 用于决定是否需要走 movieLibraryItems 把这些内容聚成 Series 卡片。普通电影库
 // 没有这类行时返回 false,继续走常规 mediaItems。
 func (e *EmbyService) movieLibraryHasEpisodicContent(ctx context.Context, libraryID string) (bool, error) {
+	// 这个查询要跑 81 条 LIKE 的 COUNT（`movieLibraryHasEpisodicContent` 内部），
+	// 每次常规浏览都会吃一发，但结果是一个库级布尔值、很少变化。
+	// 缓存 5 分钟，扫描/删除时随折叠顺序表一起清空。
+	if v, ok := lookupEpisodicContentCache(libraryID); ok {
+		return v, nil
+	}
 	clause, args := embyLikelyEpisodicPathSQL()
 	if clause == "" {
 		return false, nil
@@ -28,7 +34,9 @@ func (e *EmbyService) movieLibraryHasEpisodicContent(ctx context.Context, librar
 	if err := q.Limit(1).Count(&count).Error; err != nil {
 		return false, err
 	}
-	return count > 0, nil
+	has := count > 0
+	rememberEpisodicContentCache(libraryID, has)
+	return has, nil
 }
 
 // movieLibraryItems 处理电影类型库的常规浏览,返回「真正的电影(Movie)」与
@@ -127,7 +135,7 @@ func (e *EmbyService) movieLibraryItems(ctx context.Context, p ItemsParams) (map
 			pageMovies = append(pageMovies, *en.media)
 		}
 	}
-	moviePayloads, err := e.payloadsForMedia(ctx, pageMovies, p.UserID)
+	moviePayloads, err := e.payloadsForMedia(ctx, pageMovies, p.UserID, embyWantsMediaSources(p.Fields))
 	if err != nil {
 		return nil, err
 	}

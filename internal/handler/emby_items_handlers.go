@@ -30,6 +30,7 @@ func parseEmbyItemsParams(c *gin.Context) service.ItemsParams {
 	}
 	return service.ItemsParams{
 		UserID:           uid,
+		Fields:           embySplitCSV(firstQueryValue(c, "Fields", "fields")),
 		ParentID:         firstQueryValue(c, "ParentId", "parentId", "parentid"),
 		IDs:              splitOpt(firstQueryValue(c, "Ids", "ids")),
 		SearchTerm:       firstQueryValue(c, "SearchTerm", "searchTerm", "searchterm"),
@@ -60,6 +61,23 @@ func parseEmbySeasonIndexQuery(c *gin.Context) *int {
 		return nil
 	}
 	return &value
+}
+
+// embySplitCSV 把逗号分隔的查询参数拆成切片，空串返回 nil。
+// parseEmbyItemsParams 里有一个同名闭包，这里给其它 handler（Seasons / Episodes）
+// 复用同一套语义，避免两处行为漂移。
+func embySplitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func embyFirstNonEmptyString(values ...string) string {
@@ -207,6 +225,9 @@ func embyShowSeasonsHandler(svc *service.Container) gin.HandlerFunc {
 			UserID:   embyEffectiveUserID(c),
 			ParentID: c.Param("id"),
 			Limit:    500,
+			// 解析 Fields 保持与 /Items 同语义；注意 Seasons 返回的是 season payload，
+			// 本身不含 MediaSources，这一项在大多数库上是空转，留着是为了口径统一。
+			Fields: embySplitCSV(firstQueryValue(c, "Fields", "fields")),
 		}
 		out, err := svc.Emby.Items(c.Request.Context(), params)
 		if err != nil {
@@ -250,6 +271,7 @@ func embyShowEpisodesHandler(svc *service.Container) gin.HandlerFunc {
 			Limit:            limit,
 			StartIndex:       startIndex,
 			SeasonIndex:      seasonIndex,
+			Fields:           embySplitCSV(firstQueryValue(c, "Fields", "fields")),
 		}
 		out, err := svc.Emby.Items(c.Request.Context(), params)
 		if err != nil {

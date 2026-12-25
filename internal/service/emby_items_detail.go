@@ -110,7 +110,7 @@ func (e *EmbyService) Item(ctx context.Context, mediaID, userID string) (map[str
 		}
 	}
 	// 单条目 payload 内部对库类型/series 标题有多次查找，挂请求级缓存合并。
-	return e.itemPayload(e.withPayloadCache(ctx), m, fav, pos, true), nil
+	return e.itemPayload(e.withPayloadCache(ctx), m, fav, pos, true, true), nil
 }
 
 // LatestItems 最近添加，全库或指定库。远程媒体库(parentID 带前缀)走远程并缓存。
@@ -249,7 +249,7 @@ func (e *EmbyService) loadLatestItems(ctx context.Context, userID, parentID stri
 	if len(rows) > limit {
 		rows = rows[:limit]
 	}
-	out, err := e.payloadsForMedia(ctx, rows, userID)
+	out, err := e.payloadsForMedia(ctx, rows, userID, true)
 	if err != nil {
 		return embyLatestCacheValue{}, err
 	}
@@ -365,7 +365,7 @@ func (e *EmbyService) favoriteItems(ctx context.Context, p ItemsParams) (map[str
 					continue
 				}
 			}
-			items = append(items, e.itemPayload(ctx, m, true, 0, false))
+			items = append(items, e.itemPayload(ctx, m, true, 0, false, true))
 			continue
 		}
 		if e.remote == nil || !IsEmbyRemoteID(fav.MediaID) {
@@ -541,7 +541,7 @@ func (e *EmbyService) resumableItems(ctx context.Context, p ItemsParams) (map[st
 				seenSeries[key] = true
 			}
 			localTotal++
-			slots = append(slots, resumeSlot{item: e.itemPayload(ctx, m, favSet[h.MediaID], h.PositionMs, false)})
+			slots = append(slots, resumeSlot{item: e.itemPayload(ctx, m, favSet[h.MediaID], h.PositionMs, false, true)})
 			continue
 		}
 		if e.remote == nil || !IsEmbyRemoteID(h.MediaID) {
@@ -683,7 +683,7 @@ func (e *EmbyService) fillResumeRemotes(ctx context.Context, rows []*resumeRemot
 	wg.Wait()
 }
 
-func (e *EmbyService) itemPayload(ctx context.Context, m *model.Media, fav bool, posMs int64, includePeople bool) map[string]any {
+func (e *EmbyService) itemPayload(ctx context.Context, m *model.Media, fav bool, posMs int64, includePeople, includeMediaSources bool) map[string]any {
 	itemType := "Movie"
 	name := m.Title
 	parentID := m.LibraryID
@@ -784,7 +784,12 @@ func (e *EmbyService) itemPayload(ctx context.Context, m *model.Media, fav bool,
 			"Played":                played,
 			"PlayedPercentage":      pct,
 		},
-		"MediaSources": e.mediaSourcesForItem(ctx, m, true, false),
+	}
+	// MediaSources 是「这张卡有哪些片源」的重字段：生成它要按版本键反查同组行
+	// （无 tm_db_id 的库里走 LOWER(title) 全表扫，某 4201 行的库 20 张卡实测 1334ms）。
+	// 按 Emby 协议，列表默认不返回它；客户端点名 Fields=MediaSources 才给。
+	if includeMediaSources {
+		item["MediaSources"] = e.mediaSourcesForItem(ctx, m, true, false)
 	}
 	if primaryArtwork != "" && primaryArtworkTag != "" {
 		item["PrimaryImageTag"] = primaryArtworkTag

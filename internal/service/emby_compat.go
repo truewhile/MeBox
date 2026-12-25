@@ -83,6 +83,10 @@ type EmbyService struct {
 	latestFlight  singleflight.Group
 	latestRefresh sync.Map
 
+	// collapseIndexFlight 合并「折叠顺序表」的首次构建：缓存过期时多个
+	// 客户端同时翻页，只让第一个去扫全库，其余等同一份结果。
+	collapseIndexFlight singleflight.Group
+
 	tmdb          *TMDbProvider
 	adult         *AdultProvider
 	personImageMu sync.RWMutex
@@ -180,6 +184,9 @@ type ItemsParams struct {
 	SortOrder        string
 	Limit            int
 	StartIndex       int
+	// Fields 是客户端声明「这次要哪些重字段」（逗号分隔）。列表接口默认只返回
+	// 轻量字段；MediaSources 这类要反查同组行的重字段只在客户端点名时才生成。
+	Fields []string
 	// SeasonIndex 对应客户端的 Season / SeasonIndex 查询参数（季序号，0 为特别篇）。
 	// nil 表示不按季过滤；非 nil 时只返回该季的剧集。客户端普遍用季序号而不是
 	// 虚拟季 ID 请求剧集，缺了它 /Shows/{id}/Episodes?Season=N 会返回整部剧。

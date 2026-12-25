@@ -27,7 +27,7 @@ func TestEmbyMovieItemOmitsEmptySeasonAndSeriesFields(t *testing.T) {
 		t.Fatalf("create media: %v", err)
 	}
 
-	item := svc.itemPayload(t.Context(), &movie, false, 0, false)
+	item := svc.itemPayload(t.Context(), &movie, false, 0, false, true)
 	if item["Type"] != "Movie" {
 		t.Fatalf("Type = %#v, want Movie", item["Type"])
 	}
@@ -57,7 +57,7 @@ func TestEmbyEpisodeItemKeepsSeasonAndSeriesFields(t *testing.T) {
 		t.Fatalf("create media: %v", err)
 	}
 
-	item := svc.itemPayload(t.Context(), &episode, false, 0, false)
+	item := svc.itemPayload(t.Context(), &episode, false, 0, false, true)
 	if item["Type"] != "Episode" {
 		t.Fatalf("Type = %#v, want Episode", item["Type"])
 	}
@@ -71,9 +71,9 @@ func TestEmbyEpisodeItemKeepsSeasonAndSeriesFields(t *testing.T) {
 
 func TestDropEmptyStringFields(t *testing.T) {
 	item := map[string]any{
-		"SeasonId":  "",
-		"SeriesId":  "   ",
-		"SeriesName": "命运石之门",
+		"SeasonId":    "",
+		"SeriesId":    "   ",
+		"SeriesName":  "命运石之门",
 		"IndexNumber": 0,
 	}
 	dropEmptyStringFields(item, "SeasonId", "SeriesId", "SeriesName")

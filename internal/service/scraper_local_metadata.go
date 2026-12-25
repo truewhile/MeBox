@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"gorm.io/gorm"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -269,6 +270,13 @@ func (s *ScraperService) applyLocalMetadataMatch(ctx context.Context, m *model.M
 }
 
 func (s *ScraperService) invalidateMediaCache(ctx context.Context) {
+	// 刮削会改 title / tm_db_id / year —— 正是折叠分组用的字段。
+	// 不失效顺序表的话，同一部片的两个版本在刮削后不再合并，要等下次整库扫描。
+	var db *gorm.DB
+	if s != nil && s.repo != nil {
+		db = s.repo.DB
+	}
+	invalidateCollapseIndex(db)
 	if s != nil && s.cache != nil {
 		s.cache.DeletePrefix(ctx, "media:")
 		s.cache.DeletePrefix(ctx, "stats:")

@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"gorm.io/gorm"
 	"sort"
 	"strings"
 	"time"
@@ -197,6 +198,14 @@ func (s *MediaService) versionSiblingsCacheKey(libraryIDs []string, groupKey str
 }
 
 func (s *MediaService) invalidateMediaCache(ctx context.Context) {
+	// 折叠顺序表是独立的进程内缓存，库有变动时必须一起丢弃，否则新片
+	// 要等 2 分钟 TTL 才会出现。
+	var db *gorm.DB
+	if s != nil && s.repo != nil {
+		db = s.repo.DB
+	}
+	// 内存立即失效；数据库副本按 3 秒去抖清理（见 scheduleCollapseIndexPurge）。
+	invalidateCollapseIndex(db)
 	if s != nil && s.cache != nil {
 		s.cache.DeletePrefix(ctx, "media:")
 		s.cache.DeletePrefix(ctx, "stats:")

@@ -26,7 +26,10 @@ const (
 	// 换图的生效延迟即这个窗口，2 分钟对图片缓存足够。
 	artworkTagCacheTTL = 2 * time.Minute
 	// artworkTagCacheLimit 超过就整体丢弃，避免长跑进程无界增长。
-	artworkTagCacheLimit = 4000
+	// 4000 在「单库 3000+ 张卡 + 其它库」的规模下会被浏览一遍就撑满，
+	// 于是整表清空、之后每张卡重新 os.Stat 一次（热页的磁盘开销在这里）。
+	// 20000 条约 4 MB，够覆盖全部卡片，仍然有界。
+	artworkTagCacheLimit = 20000
 	// artworkTagHashLen 是十六进制指纹长度（8 位 = 32 bit），客户端只做字符串
 	// 比较，够用且和 libraryCoverTag 的取值风格一致。
 	artworkTagHashLen = 8
