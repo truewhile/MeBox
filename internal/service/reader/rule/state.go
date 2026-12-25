@@ -15,6 +15,59 @@ import (
 // getLoginHeader/putLoginHeader 与 CookieStore。实现由服务层落库提供；
 // 未注入时退回进程内 MemoryState（单测、冒烟 CLI 用）。
 
+// SourceVariableGet 从书源变量 JSON 的顶层读取一个键。
+//
+// 字符串键返回原值，对象、数组、数字、布尔等返回紧凑 JSON 文本，缺失或
+// 变量不是合法 JSON 对象时返回空串。不要用 map[string]string 解整份变量：
+// 书源（如光遇聚合）会在同一份变量里同时保存字符串
+// （线路）和嵌套对象（云端配置、更多设置）。
+func SourceVariableGet(raw, key string) string {
+	if key == "" || strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		return ""
+	}
+	item, ok := values[key]
+	if !ok {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(item, &text); err == nil {
+		return text
+	}
+	return strings.TrimSpace(string(item))
+}
+
+// SourceVariablePut 在保留其它顶层键（含嵌套对象/数组等非字符串值）的前提下，
+// 将一个字符串键写回书源变量 JSON。
+//
+// 旧实现按 map[string]string 解码再整体写回：只要变量里有嵌套对象（光遇聚合的
+// 「更多设置」），目录规则里的 java.put('book_id', ...) 就会把嵌套值变成空串，
+// 用户保存的搜索模式（听书）随之丢失，下一次搜索退回默认小说。
+func SourceVariablePut(raw, key, value string) string {
+	if key == "" {
+		return raw
+	}
+	values := map[string]json.RawMessage{}
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		if err := json.Unmarshal([]byte(trimmed), &values); err != nil || values == nil {
+			values = map[string]json.RawMessage{}
+		}
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return raw
+	}
+	values[key] = encoded
+	out, err := json.Marshal(values)
+	if err != nil {
+		return raw
+	}
+	return string(out)
+}
+
 // SourceState 书源会话状态读写接口。
 type SourceState interface {
 	// GetVariable / SetVariable 对应 source.getVariable / source.setVariable。

@@ -308,26 +308,14 @@ func sourceKeyGet(state SourceState, key string) string {
 	if key == "" {
 		return ""
 	}
-	var m map[string]string
-	_ = json.Unmarshal([]byte(state.GetVariable()), &m)
-	return m[sourceKVVar+key]
+	return SourceVariableGet(state.GetVariable(), sourceKVVar+key)
 }
 
 func sourceKeyPut(state SourceState, key, val string) {
 	if key == "" {
 		return
 	}
-	m := map[string]string{}
-	_ = json.Unmarshal([]byte(state.GetVariable()), &m)
-	if m == nil {
-		m = map[string]string{}
-	}
-	m[sourceKVVar+key] = val
-	b, err := json.Marshal(m)
-	if err != nil {
-		return
-	}
-	state.SetVariable(string(b))
+	state.SetVariable(SourceVariablePut(state.GetVariable(), sourceKVVar+key, val))
 }
 
 // headerCookieURL 取 loginHeader 里 Cookie 归属的 URL。

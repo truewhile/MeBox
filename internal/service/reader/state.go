@@ -91,31 +91,14 @@ func (st *sourceState) SetVariable(v string) {
 // GetVariableKey / SetVariableKey 以键为单位读写源变量 map，
 // 对应 legado source.variableMap（规则里的 @get:{} / @put:{} 与 java.get/put 走这里）。
 func (st *sourceState) GetVariableKey(key string) string {
-	if key == "" {
-		return ""
-	}
-	var m map[string]string
-	if json.Unmarshal([]byte(st.variable), &m) != nil {
-		return ""
-	}
-	return m[key]
+	return rule.SourceVariableGet(st.variable, key)
 }
 
 func (st *sourceState) SetVariableKey(key, value string) {
 	if key == "" {
 		return
 	}
-	m := map[string]string{}
-	_ = json.Unmarshal([]byte(st.variable), &m)
-	if m == nil {
-		m = map[string]string{}
-	}
-	m[key] = value
-	b, err := json.Marshal(m)
-	if err != nil {
-		return
-	}
-	st.SetVariable(string(b))
+	st.SetVariable(rule.SourceVariablePut(st.variable, key, value))
 }
 
 func (st *sourceState) GetLoginInfo() string { return st.loginInfo }

@@ -2,6 +2,7 @@ package reader
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -57,5 +58,36 @@ func TestSourceStateFlushIgnoresCancelledRequest(t *testing.T) {
 	got := svc.newSourceState(ctx, url).GetVariable()
 	if !strings.Contains(got, "v3.example.com") {
 		t.Fatalf("取消请求后状态仍应落库: %q", got)
+	}
+}
+
+// TestSourceStateKeyWritePreservesNestedSettings 回归：目录规则 java.put 写
+// book_id 时，不能把源变量里的嵌套「更多设置」等对象清空，否则用户保存的
+// 搜索模式（听书）会退回默认小说。
+func TestSourceStateKeyWritePreservesNestedSettings(t *testing.T) {
+	svc, _ := newLoginTestService(t)
+	ctx := t.Context()
+	const url = "https://guangyu.example.com"
+
+	st := svc.newSourceState(ctx, url)
+	st.SetVariable(`{"线路":"https://v1.example.com","云端配置":{"hosts":["https://v1.example.com"]},"更多设置":{"搜索模式":"听书","显示图片":"true"}}`)
+	st.SetVariableKey("book_id", "MjI2")
+	st.flush()
+
+	saved := svc.newSourceState(ctx, url)
+	if got := saved.GetVariableKey("book_id"); got != "MjI2" {
+		t.Fatalf("book_id = %q", got)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(saved.GetVariable()), &parsed); err != nil {
+		t.Fatalf("源变量不是合法 JSON: %v", err)
+	}
+	settings, ok := parsed["更多设置"].(map[string]any)
+	if !ok || settings["搜索模式"] != "听书" {
+		t.Fatalf("写 book_id 后搜索模式丢失: %#v", parsed["更多设置"])
+	}
+	cloud, ok := parsed["云端配置"].(map[string]any)
+	if !ok || cloud["hosts"] == nil {
+		t.Fatalf("写 book_id 后云端配置丢失: %#v", parsed["云端配置"])
 	}
 }
