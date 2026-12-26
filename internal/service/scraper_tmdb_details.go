@@ -169,7 +169,8 @@ func (s *ScraperService) writeMediaNFOAfterScrape(ctx context.Context, m *model.
 	if err != nil || refreshed == nil {
 		return
 	}
-	if path, err := WriteMediaNFO(refreshed); err != nil {
+	actors := loadNFOActors(ctx, s.repo.DB, refreshed.ID)
+	if path, err := WriteMediaNFOWithActors(refreshed, actors); err != nil {
 		s.log.Warn("write nfo after scrape failed", zap.String("media_id", m.ID), zap.Error(err))
 	} else {
 		s.log.Debug("write nfo after scrape", zap.String("media_id", m.ID), zap.String("path", path))
