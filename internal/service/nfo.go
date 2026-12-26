@@ -56,23 +56,26 @@ type movieNFO struct {
 	Genre     []string      `xml:"genre,omitempty"`
 	Country   []string      `xml:"country,omitempty"`
 	Language  []string      `xml:"language,omitempty"`
+	// Actors 是扫描时落库的 media_people（kind=cast）。nil 时不输出任何 <actor>。
+	Actors []nfoActorOut `xml:"actor,omitempty"`
 }
 
 type episodeNFO struct {
-	XMLName   xml.Name `xml:"episodedetails"`
-	Title     string   `xml:"title"`
-	ShowTitle string   `xml:"showtitle,omitempty"`
-	Season    int      `xml:"season"`
-	Episode   int      `xml:"episode"`
-	Year      int      `xml:"year,omitempty"`
-	Plot      string   `xml:"plot,omitempty"`
-	Rating    float32  `xml:"rating,omitempty"`
-	Poster    string   `xml:"thumb,omitempty"`
-	Fanart    string   `xml:"fanart,omitempty"`
-	TMDb      int      `xml:"tmdbid,omitempty"`
-	Genre     []string `xml:"genre,omitempty"`
-	Country   []string `xml:"country,omitempty"`
-	Language  []string `xml:"language,omitempty"`
+	XMLName   xml.Name      `xml:"episodedetails"`
+	Title     string        `xml:"title"`
+	ShowTitle string        `xml:"showtitle,omitempty"`
+	Season    int           `xml:"season"`
+	Episode   int           `xml:"episode"`
+	Year      int           `xml:"year,omitempty"`
+	Plot      string        `xml:"plot,omitempty"`
+	Rating    float32       `xml:"rating,omitempty"`
+	Poster    string        `xml:"thumb,omitempty"`
+	Fanart    string        `xml:"fanart,omitempty"`
+	TMDb      int           `xml:"tmdbid,omitempty"`
+	Genre     []string      `xml:"genre,omitempty"`
+	Country   []string      `xml:"country,omitempty"`
+	Language  []string      `xml:"language,omitempty"`
+	Actors    []nfoActorOut `xml:"actor,omitempty"`
 }
 
 // ExportOne writes a movie.nfo file next to the media file. Existing files
@@ -92,7 +95,8 @@ func (s *NFOService) ExportOne(ctx context.Context, mediaID string) (string, err
 		return "", errors.New("media has empty path")
 	}
 
-	dst, err := WriteMediaNFO(m)
+	actors := loadNFOActors(ctx, s.repo.DB, m.ID)
+	dst, err := WriteMediaNFOWithActors(m, actors)
 	if err != nil {
 		return "", err
 	}
@@ -130,13 +134,23 @@ func nfoPath(media string) string {
 	return filepath.Join(dir, fmt.Sprintf("%s.nfo", base))
 }
 
+// WriteMediaNFO 写 sidecar，不写演员。保留这个入口是因为扫描 / 测试大量在用它；
+// 需要 <actor> 的调用方走 WriteMediaNFOWithActors，实际实现只有一份。
 func WriteMediaNFO(m *model.Media) (string, error) {
+	return WriteMediaNFOWithActors(m, nil)
+}
+
+// WriteMediaNFOWithActors 写 sidecar 并带上演员列表。actors 为空时与 WriteMediaNFO 等价：
+// 没有演员数据就一个 <actor> 都不写，不能写成空标签让 Kodi 认为这条目演员表是空的。
+func WriteMediaNFOWithActors(m *model.Media, actors []nfoActorOut) (string, error) {
 	if m == nil {
 		return "", errors.New("media not found")
 	}
 	if m.Path == "" {
 		return "", errors.New("media has empty path")
 	}
+
+	actors = sanitizeNFOActors(actors)
 
 	var doc any
 	if m.SeasonNum > 0 || m.EpisodeNum > 0 {
@@ -163,6 +177,7 @@ func WriteMediaNFO(m *model.Media) (string, error) {
 			Genre:     splitNFOList(m.Genres),
 			Country:   splitNFOList(m.Countries),
 			Language:  splitNFOList(m.Languages),
+			Actors:    actors,
 		}
 	} else {
 		title := m.Title
@@ -189,6 +204,7 @@ func WriteMediaNFO(m *model.Media) (string, error) {
 			Genre:     splitNFOList(m.Genres),
 			Country:   splitNFOList(m.Countries),
 			Language:  splitNFOList(m.Languages),
+			Actors:    actors,
 		}
 	}
 	out, err := xml.MarshalIndent(doc, "", "  ")
