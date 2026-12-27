@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react'
 import { useParams } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import {
@@ -50,16 +50,14 @@ import { getReaderAudioEngine } from './readerAudioEngine'
 const COLUMN_GAP = 48
 
 /**
- * 正文「保持真实渲染」的页窗口：当前页 ± 这么多页的段落不做 content-visibility 跳过。
+ * 正文「保持绘制」的页窗口：当前页 ± 这么多页的段落才恢复绘制，其余用
+ * visibility:hidden 跳过绘制。
  *
- * 为什么要有这个窗口：被跳过的段落不能每帧重算可见性。翻页/拖动时内容每移动一点，
- * 进入或离开视口的段落都要重新判定，而每次判定变化都会重排整条多栏流——实测一次
- * 滑动触发 32 次 layout（20 次滑动主线程 10.6s，JS 只占 0.014s），帧根本画不完，
- * 表现出来就是两页之间抖。窗口固定住以后，动画期间不再有可见性变化，帧就稳了；
- * 只有读完窗口（每 TEXT_WARM_SHIFT 页）才付一次重排。
+ * visibility 不参与布局和分栏，窗口移动只切绘制、不会重排多栏流，所以页数
+ * 和每页内容始终稳定；窗口固定住后动画期间也不再有大量样式变更。
  */
 const TEXT_WARM_PAGES = 12
-/** 页码漂出这个范围才移动渲染窗口，避免每翻一页都改可见性触发重排。 */
+/** 页码漂出这个范围才移动渲染窗口，避免每翻一页都改一批段落的绘制开关。 */
 const TEXT_WARM_SHIFT = 6
 
 /** 正文里的图片占位行前缀（本地 EPUB 的图片，服务端已换成签名地址）。 */
@@ -123,25 +121,31 @@ const ReaderTextPageBody = memo(function ReaderTextPageBody({
   fontSize,
   accent,
   onOpenComment,
+  onImageLoad,
+  paintSkip,
 }: {
   blocks: ReaderParagraphBlock[]
   paragraphSpacing: number
   fontSize: number
   accent: string
   onOpenComment: (comment: ReaderContentComment) => void
+  onImageLoad?: () => void
+  /**
+   * 滚动模式：用 content-visibility 跳过离屏段落绘制。
+   * 翻页模式不能这么做——content-visibility 的布局包含会改变多栏里的
+   * 分栏断点（按需跳过的段落没法跨栏拆分），scrollWidth 随哪些段落在窗口内
+   * 抖动，页数就会多出空白假页。翻页模式改由 applyParagraphWarmWindow
+   * 用 visibility 跳过绘制（不影响布局与分栏）。
+   */
+  paintSkip: boolean
 }) {
+  const skipPaint: CSSProperties | undefined = paintSkip
+    ? { contentVisibility: 'auto', containIntrinsicSize: 'auto 4em' }
+    : undefined
   return (
     <>
       {blocks.map((block, key) => {
         const { text, comments } = block
-        // content-visibility：跳过视口外段落的绘制，否则每次 transform 都要重绘整章
-        // （实测可到数百毫秒）。默认全部按需跳过；当前页附近的段落由
-        // applyParagraphWarmWindow 改成 visible 并固定成一个窗口——被跳过的段落
-        // 会在每帧重新判定可见性，导致动画期间反复重排（见 TEXT_WARM_PAGES）。
-        const skipPaint: CSSProperties = {
-          contentVisibility: 'auto',
-          containIntrinsicSize: 'auto 4em',
-        }
         if (text.startsWith(IMG_MARK)) {
           return (
             <p key={key} style={{ marginBottom: paragraphSpacing, textAlign: 'center', ...skipPaint }}>
@@ -149,6 +153,7 @@ const ReaderTextPageBody = memo(function ReaderTextPageBody({
                 src={text.slice(IMG_MARK.length)}
                 alt=""
                 referrerPolicy="no-referrer"
+                onLoad={onImageLoad}
                 style={{ maxWidth: '100%', maxHeight: '70vh', margin: '0 auto', objectFit: 'contain' }}
               />
             </p>
@@ -323,6 +328,10 @@ export default function ReaderViewPage() {
   // 分页状态
   const viewportRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  /** 滚动模式：手指在章末继续上拉 / 章首继续下拉，松手切到下一章 / 上一章。 */
+  const scrollPullRef = useRef<{ startY: number; action: 'next' | 'prev' | null }>({ startY: 0, action: null })
+  /** 当前已落进 DOM 的正文属于哪一章；换章瞬间 content 还是旧章内容，恢复位置不能吃在那次渲染上。 */
+  const contentChapterRef = useRef<number | null>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   /** 文本跟手层：滑动动画也写在这一层，避免给整章多栏做 transition。 */
   const pageDragRef = useRef<HTMLDivElement>(null)
@@ -343,8 +352,6 @@ export default function ReaderViewPage() {
   const snapTextPageRef = useRef(false)
   /** 把 pageRef 同步回 React state 的防抖定时器；翻页热路径上绝不同步 setPage。 */
   const textPageSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  /** 首次分页完成后锁住 pageCount，避免 content-visibility 改变 scrollWidth 后反复 setPageCount。 */
-  const pageCountLockedRef = useRef(false)
   /** 正文段落节点与它们各自落在的页号，用来算「当前页附近的渲染窗口」。 */
   const paragraphsRef = useRef<NodeListOf<HTMLParagraphElement> | null>(null)
   const paragraphColsRef = useRef<Int32Array | null>(null)
@@ -369,6 +376,8 @@ export default function ReaderViewPage() {
   const contentCache = useRef(new Map<string, ReaderChapterContent>())
   const pendingPosRef = useRef(0)
   const pendingEndRef = useRef(false)
+  /** 翻页模式下正文内嵌图片加载完成会改变段落高度，计数变化触发重新分页。 */
+  const [textImageVersion, setTextImageVersion] = useState(0)
 
   // ── 漫画双页铺开（桌面端） ──
   // 窗口宽度决定双页是否可用：偏好在 settings 里（用户可关），但窗口不够宽时
@@ -556,6 +565,7 @@ export default function ReaderViewPage() {
       // 而本地 chapters 还是旧源的，这一次请求必然失败（「章节缓存为空」）；等新源目录
       // 落地后正文 effect 会再来一次并且成功，但不清这里的话，旧错误会一直压在正文上。
       setError('')
+      contentChapterRef.current = null
       setContent(null)
       setLoadingStage('content')
       try {
@@ -570,11 +580,11 @@ export default function ReaderViewPage() {
         if (cancelled) return
         setContentType(ct.type)
         setMedia(ct)
+        contentChapterRef.current = chapterIndex
         setContent(ct.content ?? '')
         // 换章瞬移到目标页，不要带着上一章的翻页过渡滑过去。
         snapTextPageRef.current = true
         appliedTextPageRef.current = -1
-        pageCountLockedRef.current = false
         pageRef.current = 0
         setPage(0)
         setComicPage(0)
@@ -686,26 +696,37 @@ export default function ReaderViewPage() {
   }, [])
 
   /**
-   * 重算「段落 → 页号」映射。正文是一条超长多栏流，段落落在哪一栏只能从布局读。
-   * 2500 段读一遍 offsetLeft 约 2ms（布局干净时），比让浏览器每帧自己重算便宜得多。
+   * 正文是多栏流：先按真实布局量出「段落 → 页号」映射，并把离屏绘制统一
+   * 收回隐藏，再由 applyParagraphWarmWindow 把当前页附近放出来。
+   *
+   * 翻页模式不能拿 content-visibility 估算高度分页：按需跳过的段落会改变
+   * 多栏断点（4em 估算让短段落章节多出空白假页，翻到章尾点下一页跨不了章；
+   * 跨栏段落被拆分方式变化又让页数随渲染窗口来回抖）。visibility 不参与
+   * 布局，只跳过绘制，分栏结果和页数从首次排版起就稳定准确。
    */
-  const refreshParagraphColumns = useCallback(() => {
+  const measureParagraphColumns = useCallback(() => {
+    const vp = viewportRef.current
     const el = contentRef.current
-    if (!el) return
+    if (!vp || !el) return
+    const width = Math.max(1, Math.round(vp.getBoundingClientRect().width))
+    const widthPx = `${width}px`
+    if (el.style.width !== widthPx) el.style.width = widthPx
+    if (el.style.columnWidth !== widthPx) el.style.columnWidth = widthPx
     const ps = el.querySelectorAll('p')
     const stride = textPageStride()
     const cols = new Int32Array(ps.length)
     for (let i = 0; i < ps.length; i++) cols[i] = Math.floor(ps[i].offsetLeft / stride)
+    // 先全部隐藏，applyParagraphWarmWindow 只放开当前窗口。
+    for (let i = 0; i < ps.length; i++) ps[i].style.setProperty('visibility', 'hidden')
     paragraphsRef.current = ps
     paragraphColsRef.current = cols
-    // 映射变了，缓存的「谁在渲染」标记不能沿用：下次应用时以 DOM 现状为基准重算。
     paragraphWarmRef.current = new Uint8Array(ps.length)
     warmCenterRef.current = -1
   }, [textPageStride])
 
   /**
-   * 把当前页附近的段落固定成「真实渲染」，其余继续按需跳过。
-   * 只有分类真的变了的段落才写 DOM，所以窗口不动时这个函数是空转。
+   * 把当前页附近的段落恢复正常绘制，其余隐藏绘制。
+   * visibility 不参与布局和分栏，这里只切绘制，不改页数、不触发重排。
    */
   const applyParagraphWarmWindow = useCallback(
     (nextPage: number) => {
@@ -716,38 +737,27 @@ export default function ReaderViewPage() {
       if (!cols || !ps || !warm || cols.length !== ps.length) return
       const center = warmCenterRef.current
       if (center >= 0 && Math.abs(nextPage - center) <= TEXT_WARM_SHIFT) return
-      if (center < 0) {
-        for (let i = 0; i < ps.length; i++) warm[i] = ps[i].style.contentVisibility === 'visible' ? 1 : 0
-      }
       warmCenterRef.current = nextPage
       const lo = nextPage - TEXT_WARM_PAGES
       const hi = nextPage + TEXT_WARM_PAGES
-      let flipped = false
       for (let i = 0; i < ps.length; i++) {
         const want = cols[i] >= lo && cols[i] <= hi ? 1 : 0
         if (warm[i] === want) continue
         warm[i] = want
-        flipped = true
-        // 放进窗口 = visible（真实渲染），移出窗口 = auto（按需跳过，高度用记住的值）。
-        ps[i].style.setProperty('content-visibility', want ? 'visible' : 'auto')
+        ps[i].style.setProperty('visibility', want ? 'visible' : 'hidden')
       }
-      // 可见性一变，段落高度就从估算值换成真实值，后面所有段落都会挪位，
-      // 缓存的映射随即过期。等下一帧布局落定再重算，别卡在这一帧里。
-      if (flipped) requestAnimationFrame(() => refreshParagraphColumns())
     },
-    [settings.pageMode, contentType, refreshParagraphColumns],
+    [settings.pageMode, contentType],
   )
 
-  /** 退出翻页模式时把整章段落放回按需跳过，别留着上一次的渲染窗口。 */
+  /** 退出翻页模式：正文在滚动模式要全部可见，清掉隐藏绘制。 */
   const resetParagraphWarmWindow = useCallback(() => {
     const ps = paragraphsRef.current
-    const warm = paragraphWarmRef.current
-    if (!ps || !warm) return
-    for (let i = 0; i < ps.length; i++) {
-      if (!warm[i]) continue
-      warm[i] = 0
-      ps[i].style.setProperty('content-visibility', 'auto')
-    }
+    if (!ps) return
+    for (let i = 0; i < ps.length; i++) ps[i].style.removeProperty('visibility')
+    paragraphsRef.current = null
+    paragraphColsRef.current = null
+    paragraphWarmRef.current = null
     warmCenterRef.current = -1
   }, [])
 
@@ -817,61 +827,66 @@ export default function ReaderViewPage() {
     const count = Math.max(1, Math.ceil((total + COLUMN_GAP) / (width + COLUMN_GAP)))
 
     const widthChanged = width !== vwRef.current
-    if (widthChanged) pageCountLockedRef.current = false
-    // content-visibility 只给视口附近的段落算真尺寸，远端的段落按估算高度参与分页，
-    // 所以 scrollWidth 会随阅读单向变大。锁定期内只接受变大（页数更准，且增长是单向
-    // 的，不会来回抖）；不接受变小——正文一跳回估算值就会把页码夹回上一页，
-    // 表现出来就是「翻到下一页又被拉回上一页」。
-    const effectiveCount = pageCountLockedRef.current ? Math.max(count, pageCountRef.current) : count
-    const countGrew = effectiveCount !== pageCountRef.current
+    // 翻页模式不靠 content-visibility 估算分页，scrollWidth 就是真实页数；
+    // 字号/列宽变化时页数自然可能变大或变小，两个方向都要接受。
+    const countChanged = count !== pageCountRef.current
 
-    const pendingEnd = pendingEndRef.current && effectiveCount > 0
+    const pendingEnd = pendingEndRef.current && count > 0
     const pendingPos = pendingPosRef.current > 0
-    const clamped = Math.min(pageRef.current, Math.max(0, effectiveCount - 1))
+    const clamped = Math.min(pageRef.current, Math.max(0, count - 1))
     const nextPage = pendingEnd
-      ? effectiveCount - 1
+      ? count - 1
       : pendingPos
-        ? Math.min(pendingPosRef.current, effectiveCount - 1)
+        ? Math.min(pendingPosRef.current, count - 1)
         : clamped
 
     if (pendingEnd) pendingEndRef.current = false
     if (pendingPos) pendingPosRef.current = 0
 
     const pageChanged = nextPage !== pageRef.current
+    // 换章时正文 effect 已把 pageRef 归零并清掉 appliedTextPageRef，但 pageChanged 会是
+    // false：不把「DOM 还没对齐到 nextPage」算进去的话，位移会留在上一章末页的位置，
+    // 新章打开是空白页，表现为点下一页跨不了章（只有开菜单点下一章才正常）。
+    const needsApply = pageChanged || pendingEnd || pendingPos || appliedTextPageRef.current !== nextPage
 
     // 热路径上尺寸没变就别 setState——否则每次翻页都会重渲染 2000+ 段正文。
-    if (!widthChanged && !countGrew && !pageChanged && !pendingEnd && !pendingPos) {
-      if (count > 1) pageCountLockedRef.current = true
-      return
-    }
+    if (!widthChanged && !countChanged && !needsApply) return
 
     vwRef.current = width
-    pageCountRef.current = effectiveCount
+    pageCountRef.current = count
     pageRef.current = nextPage
     applyParagraphWarmWindow(nextPage)
     if (widthChanged) setVw(width)
-    if (countGrew) {
-      setPageCount(effectiveCount)
-      if (effectiveCount > 1) pageCountLockedRef.current = true
-    }
-    if (pageChanged || pendingEnd || pendingPos) {
-      snapTextPageRef.current = true
-      setPage(nextPage)
+    if (countChanged) setPageCount(count)
+    if (needsApply) {
+      if (pageChanged || pendingEnd || pendingPos) {
+        snapTextPageRef.current = true
+        setPage(nextPage)
+      } else {
+        // 只是对齐 DOM（初次排版/换章/页数变化），不要把滞后的一次性 snap 留到
+        // 之后 resize 的 layout effect 里，否则会把已经翻走的 pageRef 拉回旧 page。
+        snapTextPageRef.current = false
+      }
       updateTextPageLabel(nextPage)
       applyTextPageTransform(nextPage, false)
     }
   }, [applyTextPageTransform, updateTextPageLabel, applyParagraphWarmWindow])
 
   useLayoutEffect(() => {
-    relayout()
-    // 正文/字号/列宽变了：段落落位全变了，重新算映射并重建渲染窗口。
     if (settings.pageMode === 'page' && contentType === 'text') {
-      refreshParagraphColumns()
+      // 正文/字号/列宽/图片加载变了：重新量列映射，再算页数并对齐位移。
+      measureParagraphColumns()
+      relayout()
       applyParagraphWarmWindow(pageRef.current)
     } else {
       resetParagraphWarmWindow()
+      relayout()
+      // 滚动模式下正文节点（contentRef）已卸载；切回翻页模式是全新的空节点，
+      // 记 -1 让下一次 relayout 强制把位移/页码对齐到 pageRef。
+      appliedTextPageRef.current = -1
+      appliedTextVwRef.current = -1
     }
-  }, [relayout, refreshParagraphColumns, applyParagraphWarmWindow, resetParagraphWarmWindow, content, settings.fontSize, settings.lineHeight, settings.paragraphSpacing, settings.pageMode, contentType, vw])
+  }, [measureParagraphColumns, relayout, applyParagraphWarmWindow, resetParagraphWarmWindow, content, settings.fontSize, settings.lineHeight, settings.paragraphSpacing, settings.pageMode, contentType, vw, textImageVersion])
 
   // 页脚页码的文字只由 DOM 直接写（翻页热路径不 setState），React 那边不渲染子节点。
   // 两边都写的话，React 重渲染时会拿滞后的 page 去覆盖，覆盖失败时页面会闪一下旧页码。
@@ -947,20 +962,39 @@ export default function ReaderViewPage() {
   // 退出后进度又回到旧位置。
   useEffect(() => {
     if (settings.pageMode !== 'scroll' || content === null) return
+    // 换章后第一次渲染时 content 仍是上一章的内容（加载 effect 还没清空），
+    // 这时消费 pendingEnd / pendingPos 会让新章落到旧位置，必须等正文换成当前章。
+    if (chapterIndex === null || contentChapterRef.current !== chapterIndex) return
     const el = scrollRef.current
-    if (el) {
-      delete el.dataset.last
-      if (pendingPosRef.current > 0) {
-        el.scrollTop = pendingPosRef.current
-        pendingPosRef.current = 0
+    if (!el) return
+    delete el.dataset.last
+    // 从章首往前翻进入上一章时要停在上一章末尾，和翻页模式一致。
+    // 滚动模式正文用了 content-visibility，跳到底后视口附近的段落才真正排版，
+    // scrollHeight 会继续长高；在稳定前多钉几帧，直到真正到底。
+    if (pendingEndRef.current) {
+      pendingEndRef.current = false
+      el.scrollTop = el.scrollHeight
+      let raf = 0
+      let frames = 0
+      let lastHeight = -1
+      let stable = 0
+      const pin = () => {
+        if (scrollRef.current !== el) return
+        el.scrollTop = el.scrollHeight
+        const height = el.scrollHeight
+        stable = height === lastHeight ? stable + 1 : 0
+        lastHeight = height
+        frames += 1
+        if (frames < 60 && stable < 3) raf = requestAnimationFrame(pin)
       }
+      raf = requestAnimationFrame(pin)
+      return () => cancelAnimationFrame(raf)
+    }
+    if (pendingPosRef.current > 0) {
+      el.scrollTop = pendingPosRef.current
+      pendingPosRef.current = 0
     }
   }, [content, chapterIndex, settings.pageMode])
-
-  // 滚动模式的滚轮改成「类手机滑动」：把滚轮格数累加成目标位置再逐帧逼近，
-  // 滚动连续、松手后自己滑行一段，而不是浏览器整格跳变。
-  // 翻页模式的滚轮由下面的翻页监听器接管，这里必须关掉。
-  useSmoothWheelScroll(scrollRef, settings.pageMode === 'scroll' && contentType === 'text')
 
   // ── 进度保存（翻页 / 滚动 / 听书 / 漫画） ──
   // pos 对文本是页码、漫画是图片序号、听书是秒；audio.currentTime 带小数，
@@ -1172,7 +1206,9 @@ export default function ReaderViewPage() {
       return
     }
     if (settings.pageMode === 'scroll') {
-      scrollRef.current?.scrollBy({ top: -window.innerHeight * 0.9, behavior: 'auto' })
+      const el = scrollRef.current
+      if (el && el.scrollTop <= 2) goChapter(-1, true)
+      else el?.scrollBy({ top: -window.innerHeight * 0.9, behavior: 'auto' })
       return
     }
     // 文本翻页读 pageRef：动画期间 React page 可能还没跟上，连点不能被旧 state 卡住。
@@ -1205,6 +1241,46 @@ export default function ReaderViewPage() {
     if (pageRef.current < pageCountRef.current - 1) commitTextPage(pageRef.current + 1)
     else goChapter(1)
   }, [contentType, settings.pageMode, comicDoublePage, comicSpreads, comicSpreadIndex, media, comicPage, goChapter, commitTextPage])
+
+  // 滚动模式的滚轮改成「类手机滑动」：把滚轮格数累加成目标位置再逐帧逼近，
+  // 滚动连续、松手后自己滑行一段，而不是浏览器整格跳变。
+  // 滚到章末后继续向下滚 = 下一页（章尾即下一章）。
+  // 翻页模式的滚轮由下面的翻页监听器接管，这里必须关掉。
+  useSmoothWheelScroll(
+    scrollRef,
+    settings.pageMode === 'scroll' && contentType === 'text',
+    settings.pageMode === 'scroll' ? goNext : undefined,
+    settings.pageMode === 'scroll' ? goPrev : undefined,
+  )
+
+  // 滚动模式没有翻页覆盖层，触摸滑动与章末上拉挂在滚动容器自身。
+  // 横向滑动：左滑下一页、右滑上一页（与翻页模式一致）；纵向仍走原生滚动。
+  const onScrollPullMove = useCallback(
+    (e: ReactTouchEvent<HTMLDivElement>) => {
+      if (settings.pageMode !== 'scroll' || scrollPullRef.current.action !== null) return
+      const t = e.touches[0]
+      if (!t) return
+      const el = e.currentTarget
+      // 已经到章末（含短于一屏的内容）继续上拉 = 下一章；在章首继续下拉 = 上一章。
+      const delta = scrollPullRef.current.startY - t.clientY
+      if (delta > 64 && el.scrollTop + el.clientHeight >= el.scrollHeight - 2) {
+        // 松手时才切章：切换瞬间手指还按在屏幕上，立刻换内容会被剩下的拖动
+        // 把新章滑走一段。这里只记标记，由 onTouchEnd 统一提交。
+        scrollPullRef.current.action = 'next'
+      } else if (delta < -64 && el.scrollTop <= 2) {
+        scrollPullRef.current.action = 'prev'
+      }
+    },
+    [settings.pageMode],
+  )
+
+  const endScrollPull = useCallback(() => {
+    const action = scrollPullRef.current.action
+    scrollPullRef.current.action = null
+    if (settings.pageMode !== 'scroll') return
+    if (action === 'next') goChapter(1)
+    else if (action === 'prev') goChapter(-1, true)
+  }, [settings.pageMode, goChapter])
 
   // ── 点击分区（左 30% 上一页 / 中间呼出菜单 / 右 30% 下一页） ──
   // 翻页模式用覆盖层上的三个按钮驱动；滚动模式不能再用覆盖层——
@@ -1490,6 +1566,10 @@ export default function ReaderViewPage() {
     [openComment],
   )
 
+  const handleTextImageLoad = useCallback(() => {
+    if (settings.pageMode === 'page') setTextImageVersion((v) => v + 1)
+  }, [settings.pageMode])
+
   // ── 渲染 ──
   if (error && !book) {
     return (
@@ -1577,6 +1657,8 @@ export default function ReaderViewPage() {
                       fontSize={settings.fontSize}
                       accent={theme.accent}
                       onOpenComment={handleOpenComment}
+                      onImageLoad={handleTextImageLoad}
+                      paintSkip={false}
                     />
                   </div>
                 </div>
@@ -1585,7 +1667,30 @@ export default function ReaderViewPage() {
           ) : (
             <div
               ref={scrollRef}
-              onClick={(e) => handleZoneTap(e.clientX, e.currentTarget.getBoundingClientRect())}
+              onClick={(e) => {
+                if (consumeSwipe()) return
+                handleZoneTap(e.clientX, e.currentTarget.getBoundingClientRect())
+              }}
+              onTouchStart={(e) => {
+                scrollPullRef.current = { startY: e.touches[0]?.clientY ?? 0, action: null }
+                onTouchStart(e)
+              }}
+              onTouchMove={(e) => {
+                onScrollPullMove(e)
+                onTouchMove(e)
+              }}
+              onTouchEnd={(e) => {
+                // 已经在章界越过阈值：直接切章，不再让横滑判定补一刀。
+                if (scrollPullRef.current.action !== null) {
+                  endScrollPull()
+                  return
+                }
+                onTouchEnd(e)
+              }}
+              onTouchCancel={() => {
+                scrollPullRef.current.action = null
+                onTouchCancel()
+              }}
               onScroll={(e) => {
                 const el = e.currentTarget
                 if (chapterIndex === null) return
@@ -1609,6 +1714,8 @@ export default function ReaderViewPage() {
                   fontSize={settings.fontSize}
                   accent={theme.accent}
                   onOpenComment={handleOpenComment}
+                  onImageLoad={handleTextImageLoad}
+                  paintSkip
                 />
               </div>
             </div>
