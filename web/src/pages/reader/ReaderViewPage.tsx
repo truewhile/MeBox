@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react'
-import { useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import {
   ArrowLeft,
@@ -43,6 +43,14 @@ import { ReaderAudioPanel } from './ReaderAudioPanel'
 import { ReaderComic } from './ReaderComic'
 import { SourcePickerDialog } from './SourcePickerDialog'
 import { getReaderAudioEngine } from './readerAudioEngine'
+import {
+  PREVIEW_READER_PATH,
+  PREVIEW_READER_STORAGE_KEY,
+  buildPreviewBook,
+  parsePreviewReaderSearch,
+  previewContentParams,
+  resolvePreviewChapterIndex,
+} from './previewBook'
 
 // 文本阅读器（仿 legado ReadBookActivity：主题配色、点击区域、上下章、
 // 进度记忆、翻页/滚动双模式；桌面端限宽居中，支持键盘翻页）。
@@ -286,6 +294,12 @@ function ReaderMenuButton({ icon, label, onClick }: { icon: ReactNode; label: st
 
 export default function ReaderViewPage() {
   const { bookId = '' } = useParams()
+  const location = useLocation()
+  const navigate = useNavigate()
+  const isPreview = location.pathname === PREVIEW_READER_PATH
+  const previewSearch = isPreview ? location.search : ''
+  const previewQuery = useMemo(() => parsePreviewReaderSearch(previewSearch), [previewSearch])
+  const [previewAdding, setPreviewAdding] = useState(false)
   const settings = useReaderSettingsStore()
   const theme = getReaderTheme(settings.themeId, settings.night)
 
@@ -481,6 +495,30 @@ export default function ReaderViewPage() {
       try {
         setLoadingStage('book')
         setError('')
+        if (isPreview) {
+          if (!previewQuery.sourceUrl || !previewQuery.bookUrl) throw new Error('缺少试读书籍参数')
+          const b = buildPreviewBook(previewQuery)
+          try {
+            sessionStorage.setItem(PREVIEW_READER_STORAGE_KEY, PREVIEW_READER_PATH + previewSearch)
+          } catch {
+            // 隐私模式禁用 sessionStorage 时不影响试读本身
+          }
+          const toc = await readerAPI.toc({
+            source_id: previewQuery.sourceId || undefined,
+            source_url: b.origin,
+            book_url: b.book_url,
+            toc_url: b.toc_url || b.book_url,
+          })
+          const chs = toc.map((c) => ({ index: c.index, title: c.title, url: c.url, is_volume: c.is_volume }))
+          if (chs.length === 0) throw new Error('目录为空，请稍后重试')
+          const idx = resolvePreviewChapterIndex(chs, previewQuery)
+          if (cancelled) return
+          setBook(b)
+          setChapters(chs)
+          pendingPosRef.current = 0
+          setChapterIndex(idx)
+          return
+        }
         const books = await readerAPI.listBooks()
         const b = books.find((x) => x.id === bookId)
         if (!b) throw new Error('书籍不存在或已移出书架')
@@ -541,7 +579,7 @@ export default function ReaderViewPage() {
       cancelled = true
       cache.clear()
     }
-  }, [bookId, reloadKey])
+  }, [bookId, reloadKey, isPreview, previewSearch, previewQuery])
 
   // 正文缓存的键带上书源标识（origin + book_url）：换源后在途的旧源响应即使晚到，
   // 也只会落在旧键上，不会被新源读到。聚合源的不同子源共用同一个 origin（子源写在
@@ -572,7 +610,9 @@ export default function ReaderViewPage() {
         const cacheKey = contentCacheKey(chapterIndex)
         let ct = contentCache.current.get(cacheKey)
         if (!ct) {
-          ct = await readerAPI.bookContent(book.id, chapterIndex, ac.signal)
+          ct = isPreview
+            ? await readerAPI.previewContent(previewContentParams(book, ch, chapterIndex), ac.signal)
+            : await readerAPI.bookContent(book.id, chapterIndex, ac.signal)
           // 请求期间切了章/换了源：结果已作废，既不用也不必入缓存。
           if (cancelled) return
           contentCache.current.set(cacheKey, ct)
@@ -610,14 +650,25 @@ export default function ReaderViewPage() {
             openCredits: book.open_credits ?? 0,
             closeCredits: book.close_credits ?? 0,
             initialPos: savedPos,
+            preview: isPreview,
+            contentLoader: isPreview
+              ? (index: number) => {
+                  const target = chapters[index]
+                  return target
+                    ? readerAPI.previewContent(previewContentParams(book, target, index))
+                    : Promise.reject(new Error('章节不存在'))
+                }
+              : undefined,
           })
         }
         // 进度上报（文本的 pos 保留原值，排版完成后才被消费清零）。
         // 注意用 savedPos：非文本在上面已经把 pendingPosRef 清零了，直接读会把
-        // 刚恢复的进度又写成 0，退出重进就从头开始。
-        readerAPI
-          .saveProgress(book.id, { chapter_index: chapterIndex, pos: savedPos, chapter_title: ch.title })
-          .catch(() => undefined)
+        // 刚恢复的进度又写成 0，退出重进就从头开始。试读模式不上报书架进度。
+        if (!isPreview) {
+          readerAPI
+            .saveProgress(book.id, { chapter_index: chapterIndex, pos: savedPos, chapter_title: ch.title })
+            .catch(() => undefined)
+        }
         // 窗口预取：往后取几章（默认 3），一次批量请求由服务端并发抓取并落持久缓存。
         // 批量接口单章失败不影响其它章，命中的章节在服务端零网络开销。
         const prefetchIndexes: number[] = []
@@ -628,7 +679,20 @@ export default function ReaderViewPage() {
           if (contentCache.current.has(contentCacheKey(idx))) continue
           prefetchIndexes.push(idx)
         }
-        if (prefetchIndexes.length > 0) {
+        if (isPreview && prefetchIndexes.length > 0) {
+          // 试读没有书架批量接口，逐章预热后续几章到本页缓存即可，失败静默忽略。
+          for (const idx of prefetchIndexes.slice(0, 2)) {
+            const target = chapters[idx]
+            if (!target) continue
+            readerAPI
+              .previewContent(previewContentParams(book, target, idx), ac.signal)
+              .then((item) => {
+                if (cancelled) return
+                contentCache.current.set(contentCacheKey(idx), item)
+              })
+              .catch(() => undefined)
+          }
+        } else if (prefetchIndexes.length > 0) {
           readerAPI
             .bookContentBatch(book.id, prefetchIndexes, ac.signal)
             .then((result) => {
@@ -662,7 +726,7 @@ export default function ReaderViewPage() {
       cancelled = true
       ac.abort()
     }
-  }, [chapterIndex, book, chapters, contentCacheKey, contentReloadKey])
+  }, [chapterIndex, book, chapters, contentCacheKey, contentReloadKey, isPreview])
 
   // ── 分页排版（CSS 多栏 + 平移） ──
   /** 一页正文占的横向步长：列宽 + 列间距。分页位移和跟手补位必须用同一个值。 */
@@ -1001,7 +1065,7 @@ export default function ReaderViewPage() {
   // 统一取整后再上报，和 dur_chapter_pos 的 int 语义对齐。
   const savePos = useCallback(
     (pos: number) => {
-      if (!book || chapterIndex === null) return
+      if (isPreview || !book || chapterIndex === null) return
       // 滚动位置读自 DOM，异常时可能是 NaN；落库前挡掉，避免把进度写坏。
       if (!Number.isFinite(pos)) return
       const ch = chapters[chapterIndex]
@@ -1013,7 +1077,7 @@ export default function ReaderViewPage() {
         })
         .catch(() => undefined)
     },
-    [book, chapterIndex, chapters],
+    [book, chapterIndex, chapters, isPreview],
   )
 
   // 文本翻页进度：不依赖 React page（翻页热路径不 setPage），定时读 pageRef。
@@ -1166,6 +1230,26 @@ export default function ReaderViewPage() {
     async (origin: ReaderSearchOrigin) => {
       setSwitchOpen(false)
       if (!book) return
+      if (isPreview) {
+        const next = new URLSearchParams({
+          source_url: origin.origin,
+          book_url: origin.book_url,
+          name: book.name,
+          author: book.author,
+          cover_url: book.cover_url,
+          origin_id: origin.source_id,
+          origin_name: origin.origin_name,
+          toc_url: origin.book_url,
+          type: String(origin.origin_type ?? 0),
+        })
+        toast.success(`已切换到「${origin.origin_name || origin.origin}」`)
+        contentCache.current.clear()
+        setError('')
+        setContent(null)
+        setChapters([])
+        navigate(`${PREVIEW_READER_PATH}?${next.toString()}`, { replace: true })
+        return
+      }
       try {
         await readerAPI.switchOrigin(book.id, origin)
         toast.success(`已切换到「${origin.origin_name || origin.origin}」`)
@@ -1181,8 +1265,41 @@ export default function ReaderViewPage() {
         toast.error((e as { response?: { data?: { error?: string } } })?.response?.data?.error ?? '换源失败')
       }
     },
-    [book],
+    [book, isPreview, navigate],
   )
+
+  /** 试读页显式「加书架」：入架后跳到该书架书同一章继续阅读。 */
+  const addPreviewToShelf = useCallback(async () => {
+    if (!book || !isPreview || previewAdding) return
+    setPreviewAdding(true)
+    try {
+      const added = await readerAPI.addBook({
+        origin: {
+          source_id: previewQuery.sourceId,
+          origin: book.origin,
+          origin_name: book.origin_name,
+          origin_type: book.type,
+          book_url: book.book_url,
+          latest_chapter: book.latest_chapter_title,
+        },
+        name: book.name,
+        author: book.author,
+        cover_url: book.cover_url,
+      })
+      const pos = contentType === 'audio' ? Math.floor(useReaderAudioStore.getState().cur) : pageRef.current
+      await readerAPI
+        .saveProgress(added.id, { chapter_index: chapterIndex ?? 0, pos: Math.max(0, pos), chapter_title: chapterTitle })
+        .catch(() => undefined)
+      toast.success(`《${added.name}》已加入书架`)
+      setMenuOpen(false)
+      contentCache.current.clear()
+      navigate(`/reader/view/${added.id}?chapter=${chapterIndex ?? 0}`, { replace: true })
+    } catch (e) {
+      toast.error((e as { response?: { data?: { error?: string } } })?.response?.data?.error ?? '加入书架失败')
+    } finally {
+      setPreviewAdding(false)
+    }
+  }, [book, isPreview, previewAdding, previewQuery.sourceId, chapterIndex, chapterTitle, contentType, navigate])
 
   // 本地导入的书没有书源，不显示换源入口
   const canSwitchSource = !!book && !book.is_local
@@ -1545,6 +1662,7 @@ export default function ReaderViewPage() {
       try {
         const page = await readerAPI.openContentComment({
           book_id: book.id,
+          source_url: isPreview ? book.origin : undefined,
           url: comment.url,
           title: comment.label || '段评',
         })
@@ -1555,7 +1673,7 @@ export default function ReaderViewPage() {
         )
       }
     },
-    [book],
+    [book, isPreview],
   )
 
   // 段评点击：ReaderTextPageBody 要稳定回调，否则 memo 每次都失效。
@@ -1843,9 +1961,23 @@ export default function ReaderViewPage() {
             </button>
             <div className="min-w-0 flex-1 text-center">
               <p className="truncate text-sm font-bold">{book?.name ?? '阅读'}</p>
-              <p className="truncate text-2xs opacity-60">{currentChapter?.title ?? ''}</p>
+              <p className="truncate text-2xs opacity-60">
+                {isPreview ? `试读中 · ${currentChapter?.title || '不入书架'}` : currentChapter?.title ?? ''}
+              </p>
             </div>
-            <div className="w-9" />
+            {isPreview ? (
+              <button
+                type="button"
+                disabled={previewAdding}
+                onClick={() => void addPreviewToShelf()}
+                className="shrink-0 rounded-xl px-2.5 py-1.5 text-xs font-bold disabled:opacity-50"
+                style={{ color: theme.accent }}
+              >
+                {previewAdding ? '加入中' : '加书架'}
+              </button>
+            ) : (
+              <div className="w-9" />
+            )}
           </div>
 
           {/* 底部菜单 */}
@@ -1912,6 +2044,13 @@ export default function ReaderViewPage() {
               )}
               {canSwitchSource && (
                 <ReaderMenuButton icon={<ArrowLeftRight size={18} />} label="换源" onClick={() => { void openSourcePicker() }} />
+              )}
+              {isPreview && (
+                <ReaderMenuButton
+                  icon={<Plus size={18} />}
+                  label={previewAdding ? '加入中' : '加书架'}
+                  onClick={() => void addPreviewToShelf()}
+                />
               )}
             </div>
 

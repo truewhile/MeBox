@@ -16,6 +16,7 @@ export default function ReaderRoutes() {
       <Route path="sources" element={<ReaderSourcesPage />} />
       <Route path="replace" element={<ReaderReplacePage />} />
       <Route path="book" element={<ReaderBookPage />} />
+      <Route path="view/preview" element={<ReaderViewPage />} />
       <Route path="view/:bookId" element={<ReaderViewPage />} />
       <Route path="*" element={<Navigate to="/reader" replace />} />
     </Routes>

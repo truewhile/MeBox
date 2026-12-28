@@ -6,6 +6,7 @@ import { ArrowLeft, ArrowLeftRight, BookOpen, ChevronDown, ChevronUp, Loader2, R
 import { readerAPI, type ReaderBook, type ReaderBookInfo, type ReaderSearchOrigin, type ReaderTocChapter } from '../../api/reader'
 import ReaderBookCover from '../../components/ReaderBookCover'
 import { pickChapterIndex } from './bookDetailModel'
+import { PREVIEW_READER_PATH } from './previewBook'
 import { SourcePickerDialog } from './SourcePickerDialog'
 
 // 书籍详情页（仿 legado BookInfoActivity：封面 + 信息 + 简介 + 目录入口 + 加书架/开始阅读）。
@@ -130,29 +131,59 @@ export default function ReaderBookPage() {
     return pickChapterIndex(cached, chapter)
   }
 
-  // chapter 为空＝开始/继续阅读（沿用服务端进度）；给了章节＝目录点章跳读。
+  /** 显式点击「加入书架」才写书架，留在当前详情页。 */
+  const addToShelf = async () => {
+    setBusy(true)
+    try {
+      const book = await readerAPI.addBook({
+        origin: {
+          source_id: originID,
+          origin: sourceURL,
+          origin_name: originName || info?.name || '',
+          origin_type: sourceType,
+          book_url: bookURL,
+          latest_chapter: info?.latest_chapter ?? '',
+        },
+        name,
+        author,
+        cover_url: cover,
+      })
+      setShelfBook(book)
+      toast.success(`《${book.name || name}》已加入书架`)
+    } catch (e) {
+      toast.error((e as { response?: { data?: { error?: string } } })?.response?.data?.error ?? '加入书架失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // chapter 为空＝开始/继续阅读；给了章节＝目录点章跳读。
+  // 已在书架的书直接进书架阅读器；未入架的书走试读模式，不自动写入书架。
   const startReading = async (chapter?: ReaderTocChapter) => {
     setBusy(true)
     try {
-      let book = shelfBook
-      if (!book) {
-        book = await readerAPI.addBook({
-          origin: {
-            source_id: originID,
-            origin: sourceURL,
-            origin_name: originName || info?.name || '',
-            origin_type: sourceType,
-            book_url: bookURL,
-            latest_chapter: info?.latest_chapter ?? '',
-          },
-          name,
-          author,
-          cover_url: cover,
-        })
+      if (shelfBook) {
+        // 目录点章：带上阅读器认识的 chapter 序号跳进去（没有它阅读器就用服务端进度）。
+        const index = chapter ? await resolveChapterIndex(shelfBook.id, chapter) : null
+        navigate(index === null ? `/reader/view/${shelfBook.id}` : `/reader/view/${shelfBook.id}?chapter=${index}`)
+        return
       }
-      // 目录点章：带上阅读器认识的 chapter 序号跳进去（没有它阅读器就用服务端进度）。
-      const index = chapter ? await resolveChapterIndex(book.id, chapter) : null
-      navigate(index === null ? `/reader/view/${book.id}` : `/reader/view/${book.id}?chapter=${index}`)
+      const p = new URLSearchParams({
+        source_url: sourceURL,
+        book_url: bookURL,
+        name,
+        author,
+        cover_url: cover,
+        origin_id: originID,
+        origin_name: originName || info?.name || '',
+        toc_url: info?.toc_url || bookURL,
+        type: String(sourceType),
+      })
+      if (chapter) {
+        p.set('chapter_url', chapter.url)
+        p.set('chapter', String(chapter.index))
+      }
+      navigate(`${PREVIEW_READER_PATH}?${p.toString()}`)
     } catch (e) {
       toast.error((e as { response?: { data?: { error?: string } } })?.response?.data?.error ?? '操作失败')
     } finally {
@@ -331,7 +362,7 @@ export default function ReaderBookPage() {
             <Trash2 size={13} className="mr-1 inline" /> 移出书架
           </button>
         ) : (
-          <button type="button" onClick={() => startReading()} disabled={busy} className="btn-outline flex-1 text-xs disabled:opacity-50">
+          <button type="button" onClick={addToShelf} disabled={busy} className="btn-outline flex-1 text-xs disabled:opacity-50">
             <BookOpen size={13} className="mr-1 inline" /> 加入书架
           </button>
         )}
@@ -349,6 +380,12 @@ export default function ReaderBookPage() {
           <ArrowLeftRight size={13} className="mr-1 inline" /> 换源
         </button>
       </div>
+
+      {!shelfBook && (
+        <p className="mt-2 text-center text-2xs text-[var(--app-muted)]">
+          试读不会自动加入书架，需要收藏时请点「加入书架」
+        </p>
+      )}
 
       {/* 目录 */}
       <div className="mt-8">

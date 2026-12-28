@@ -4,6 +4,7 @@ import { Loader2, Pause, Play, X } from 'lucide-react'
 import { useReaderAudioStore } from '../../stores/readerAudio'
 import { readerCoverSrc } from '../../utils/readerCover'
 import { getReaderAudioEngine } from './readerAudioEngine'
+import { PREVIEW_READER_PATH, isPreviewBookId, previewReturnPath } from './previewBook'
 
 // 全局听书迷你条。
 //
@@ -21,8 +22,11 @@ export function ReaderMiniPlayer() {
   const cover = useReaderAudioStore((s) => s.cover)
   const status = useReaderAudioStore((s) => s.status)
 
-  const onReaderView = bookId !== '' && location.pathname === `/reader/view/${bookId}`
+  const preview = isPreviewBookId(bookId)
+  const onReaderView =
+    bookId !== '' && (preview ? location.pathname === PREVIEW_READER_PATH : location.pathname === `/reader/view/${bookId}`)
   if (!track || !bookId || onReaderView || status === 'idle') return null
+  const readerPath = preview ? previewReturnPath() : `/reader/view/${bookId}`
 
   const engine = getReaderAudioEngine()
   const playing = status === 'playing'
@@ -36,7 +40,7 @@ export function ReaderMiniPlayer() {
     >
       <button
         type="button"
-        onClick={() => navigate(`/reader/view/${bookId}`)}
+        onClick={() => navigate(readerPath)}
         className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
         title="回到阅读页"
       >

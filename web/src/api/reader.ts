@@ -267,7 +267,7 @@ export const readerAPI = {
   submitBrowserResult: (body: { id: string; body?: string; url?: string; cancelled?: boolean }) =>
     api.post('/reader/browser/result', body).then((r) => r.data),
   // 打开一条段评：复用书源登录态在宿主浏览器里承载评论页（对应书源的 showCmt）
-  openContentComment: (body: { book_id: string; url: string; title?: string }) =>
+  openContentComment: (body: { book_id: string; source_url?: string; url: string; title?: string }) =>
     api.post<ReaderBrowserPage>('/reader/comments/open', body).then((r) => r.data),
   // 承载页面内的接口请求转交服务端代发（iframe 是不透明源，带不上书源 Cookie）
   browserXHR: (body: {
@@ -398,6 +398,28 @@ export const readerAPI = {
     api
       .get<ReaderChapterContent>(`/reader/books/${id}/content`, {
         params: { chapter },
+        timeout: LONG_REQUEST_TIMEOUT,
+        signal,
+      })
+      .then((r) => r.data),
+  // 试读正文：未加入书架的书按书源 + 章节地址取内容，服务端不写书架与阅读进度。
+  previewContent: (
+    params: {
+      source_id?: string
+      source_url: string
+      book_url: string
+      toc_url?: string
+      book_name?: string
+      book_type?: number
+      chapter_url: string
+      chapter_title?: string
+      chapter: number
+    },
+    signal?: AbortSignal,
+  ) =>
+    api
+      .get<ReaderChapterContent>('/reader/preview/content', {
+        params,
         timeout: LONG_REQUEST_TIMEOUT,
         signal,
       })

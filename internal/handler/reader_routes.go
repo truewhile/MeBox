@@ -57,10 +57,11 @@ func registerReaderRoutes(authed *gin.RouterGroup, svc *service.Container) {
 	// 搜索（多源聚合）
 	g.POST("/search", readerSearchHandler(svc))
 
-	// 详情 / 目录 / 正文
+	// 详情 / 目录 / 正文（preview/content 供未入架试读，不写书架与进度）
 	g.GET("/book-info", readerBookInfoHandler(svc))
 	g.GET("/toc", readerTocHandler(svc))
 	g.GET("/content", readerContentHandler(svc))
+	g.GET("/preview/content", readerPreviewContentHandler(svc))
 
 	// 书架
 	g.GET("/books", readerListBooksHandler(svc))
@@ -286,9 +287,10 @@ func readerBrowserXHRHandler(svc *service.Container) gin.HandlerFunc {
 // 这里用承载登录页的同一套机制等价实现（见 reader.OpenContentComment）。
 func readerOpenCommentHandler(svc *service.Container) gin.HandlerFunc {
 	var body struct {
-		BookID string `json:"book_id" binding:"required"`
-		URL    string `json:"url" binding:"required"`
-		Title  string `json:"title"`
+		BookID    string `json:"book_id" binding:"required"`
+		SourceURL string `json:"source_url"`
+		URL       string `json:"url" binding:"required"`
+		Title     string `json:"title"`
 	}
 	return func(c *gin.Context) {
 		if err := c.ShouldBindJSON(&body); err != nil {
@@ -296,7 +298,7 @@ func readerOpenCommentHandler(svc *service.Container) gin.HandlerFunc {
 			return
 		}
 		userID := c.GetString(middleware.CtxUserID)
-		page, err := svc.Reader.OpenContentComment(c.Request.Context(), userID, body.BookID, body.URL, body.Title)
+		page, err := svc.Reader.OpenContentComment(c.Request.Context(), userID, body.BookID, body.SourceURL, body.URL, body.Title)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
@@ -460,6 +462,39 @@ func readerContentHandler(svc *service.Container) gin.HandlerFunc {
 			c.Request.Context(),
 			c.Query("source_id"), c.Query("source_url"), c.Query("book_url"), c.Query("chapter_url"),
 		)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, content)
+	}
+}
+
+// readerPreviewContentHandler 试读正文：按书源 + 章节地址取内容，不加入书架、不落进度。
+func readerPreviewContentHandler(svc *service.Container) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		bookType, err := strconv.Atoi(c.DefaultQuery("book_type", "0"))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "book_type 参数需为整数"})
+			return
+		}
+		chapterIndex, err := strconv.Atoi(c.DefaultQuery("chapter", "0"))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "chapter 参数需为整数"})
+			return
+		}
+		userID := c.GetString(middleware.CtxUserID)
+		content, err := svc.Reader.GetPreviewContent(c.Request.Context(), userID, reader.PreviewContentInput{
+			SourceURL:    c.Query("source_url"),
+			OriginName:   c.Query("origin_name"),
+			BookURL:      c.Query("book_url"),
+			TocURL:       c.Query("toc_url"),
+			BookName:     c.Query("book_name"),
+			ChapterURL:   c.Query("chapter_url"),
+			ChapterTitle: c.Query("chapter_title"),
+			BookType:     bookType,
+			ChapterIndex: chapterIndex,
+		}, readerContentOptions(c))
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
@@ -886,10 +921,15 @@ func readerMediaProxyHandler(svc *service.Container) gin.HandlerFunc {
 			c.Data(resp.StatusCode, contentType, decoded)
 			return
 		}
-		book, err := svc.Reader.GetBook(c.Request.Context(), bookID)
-		if err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "书籍不存在"})
-			return
+		// 验签已通过：试读书籍不在书架表里，从签名主体还原 origin 与类型即可。
+		book, isPreview := reader.PreviewBookFromMediaID(bookID)
+		if !isPreview {
+			var lookupErr error
+			book, lookupErr = svc.Reader.GetBook(c.Request.Context(), bookID)
+			if lookupErr != nil {
+				c.JSON(http.StatusNotFound, gin.H{"error": "书籍不存在"})
+				return
+			}
 		}
 		// 图片地址可自带 ",{headers:{...}}" 选项段：拆分后 headers 逐图应用，
 		// 代理地址里只保留不带选项的地址（见 ProxyURL）。

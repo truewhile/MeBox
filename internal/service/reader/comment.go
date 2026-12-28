@@ -431,7 +431,7 @@ func isBlankMarkup(s string) bool {
 // 仍然生效——前端直接 window.open 会以未登录身份访问。
 //
 // 返回的 BrowserPage 直接给前端渲染，不必走轮询（段评只需展示、无需回传 DOM）。
-func (s *ReaderService) OpenContentComment(ctx context.Context, userID, bookID, rawURL, title string) (*BrowserPage, error) {
+func (s *ReaderService) OpenContentComment(ctx context.Context, userID, bookID, sourceURL, rawURL, title string) (*BrowserPage, error) {
 	if s.repo == nil {
 		return nil, fmt.Errorf("阅读服务未就绪")
 	}
@@ -439,18 +439,23 @@ func (s *ReaderService) OpenContentComment(ctx context.Context, userID, bookID, 
 	if err != nil {
 		return nil, err
 	}
-	book, err := s.repo.GetBook(ctx, bookID)
-	if err != nil || book == nil {
+	// 试读模式的书尚未入架：允许用客户端显式传来的 source_url 找书源。
+	origin := ""
+	if book, err := s.repo.GetBook(ctx, bookID); err == nil && book != nil {
+		origin = book.Origin
+	} else if sourceURL = strings.TrimSpace(sourceURL); sourceURL != "" {
+		origin = sourceURL
+	} else {
 		return nil, fmt.Errorf("书籍不存在或已移出书架")
 	}
 	sourceID := ""
-	if src, findErr := s.repo.GetSourceAnyByURL(ctx, book.Origin); findErr == nil && src != nil {
+	if src, findErr := s.repo.GetSourceAnyByURL(ctx, origin); findErr == nil && src != nil {
 		sourceID = src.ID
 	}
 	if strings.TrimSpace(title) == "" {
 		title = "段评"
 	}
-	entry, err := s.registerBrowser(ctx, book.Origin, sourceID, userID,
+	entry, err := s.registerBrowser(ctx, origin, sourceID, userID,
 		// 段评是「只展示」的页面，没有登录会话可回写 Cookie。
 		browserCookieTarget{},
 		rule.BrowserTask{URL: target, Title: title}, browserModeOpen)

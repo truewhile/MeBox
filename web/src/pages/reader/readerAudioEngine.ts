@@ -13,7 +13,7 @@
 // 不依赖调用方在卸载时回调。
 import toast from 'react-hot-toast'
 
-import { readerAPI, type ReaderChapter } from '../../api/reader'
+import { readerAPI, type ReaderChapter, type ReaderChapterContent } from '../../api/reader'
 import { useReaderAudioStore, resetReaderAudio } from '../../stores/readerAudio'
 import { useReaderSettingsStore } from '../../stores/readerSettings'
 import { readerCoverSrc } from '../../utils/readerCover'
@@ -51,6 +51,9 @@ export interface LoadChapterInput {
   closeCredits: number
   /** 恢复进度（秒）；0 表示从头。 */
   initialPos: number
+  /** 试读模式：不上报服务端进度/片头配置，音轨通过 contentLoader 按书源解析。 */
+  preview?: boolean
+  contentLoader?: (index: number) => Promise<ReaderChapterContent>
 }
 
 class ReaderAudioEngine {
@@ -91,6 +94,9 @@ class ReaderAudioEngine {
   private retryCount = 0
   /** 自动重试的定时器句柄。 */
   private retryTimer: number | null = null
+  /** 当前播放是否试读（未入架）：试读只本地播，不写书架进度。 */
+  private previewMode = false
+  private chapterContentLoader: ((index: number) => Promise<ReaderChapterContent>) | null = null
 
   constructor() {
     const audio = new Audio()
@@ -120,6 +126,9 @@ class ReaderAudioEngine {
     }
     // 换章前把上一章的最后位置补报掉（此时 store 里还是上一章的上下文）
     this.commitProgress()
+    // 进度补报必须在切换 previewMode 之前完成，旧书才不会漏报或串用新书配置。
+    this.previewMode = input.preview === true
+    this.chapterContentLoader = input.contentLoader ?? null
     // 换章是一次全新的加载：清掉上一章遗留的自动重试计数/定时器
     this.resetRetry()
     // 换书：预取的音轨属于上一本，全部作废
@@ -231,7 +240,7 @@ class ReaderAudioEngine {
   setCredits(open: number, close: number): void {
     useReaderAudioStore.setState({ openCredits: open, closeCredits: close })
     const { bookId } = useReaderAudioStore.getState()
-    if (!bookId) return
+    if (!bookId || this.previewMode) return
     readerAPI.saveAudioConfig(bookId, { open_credits: open, close_credits: close }).catch(() => undefined)
   }
 
@@ -272,6 +281,8 @@ class ReaderAudioEngine {
   /** 完全停止并清空状态（迷你播放器的关闭按钮）。 */
   stop(): void {
     this.commitProgress()
+    this.previewMode = false
+    this.chapterContentLoader = null
     this.resetRetry()
     this.detachSource()
     this.clearPrefetch()
@@ -361,8 +372,7 @@ class ReaderAudioEngine {
     if (this.prefetched.size > 32) this.prefetched.clear()
     this.prefetching.add(index)
     const forBook = bookId
-    readerAPI
-      .bookContent(bookId, index)
+    this.fetchChapterContent(index)
       .then((ct) => {
         // 期间换了书：结果作废
         if (useReaderAudioStore.getState().bookId !== forBook) return
@@ -399,6 +409,12 @@ class ReaderAudioEngine {
     if (nextIndex === null) return
     const hit = this.prefetched.get(nextIndex)
     if (hit) this.warmNextBytes(hit.track, hit.hls)
+  }
+
+  private fetchChapterContent(index: number): Promise<ReaderChapterContent> {
+    if (this.chapterContentLoader) return this.chapterContentLoader(index)
+    const { bookId } = useReaderAudioStore.getState()
+    return readerAPI.bookContent(bookId, index)
   }
 
   /** 用预取结果接续下一章；命中返回 true（未命中由调用方走异步加载兜底）。 */
@@ -461,7 +477,7 @@ class ReaderAudioEngine {
     }
     useReaderAudioStore.setState({ status: 'loading', error: '' })
     try {
-      const ct = await readerAPI.bookContent(bookId, index)
+      const ct = await this.fetchChapterContent(index)
       const track = ct.tracks?.[0]
       if (ct.type !== 'audio' || !track) {
         this.fail('本章没有可播放的音频')
@@ -536,7 +552,7 @@ class ReaderAudioEngine {
     const token = this.loadToken
     const resumeAt = this.lastTime > 0 ? this.lastTime : s.cur
     try {
-      const ct = await readerAPI.bookContent(s.bookId, s.chapterIndex)
+      const ct = await this.fetchChapterContent(s.chapterIndex)
       if (token !== this.loadToken) return
       const track = ct.tracks?.[0]
       if (ct.type !== 'audio' || !track) {
@@ -698,7 +714,7 @@ class ReaderAudioEngine {
 
   private persistProgress(): void {
     const { bookId, chapterIndex, chapterTitle } = useReaderAudioStore.getState()
-    if (!bookId || this.lastTime <= 0) return
+    if (this.previewMode || !bookId || this.lastTime <= 0) return
     const pos = Math.max(0, Math.floor(this.lastTime))
     const key = `${bookId}|${chapterIndex}|${pos}`
     if (key === this.savedKey) return
