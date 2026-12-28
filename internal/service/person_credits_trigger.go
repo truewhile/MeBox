@@ -99,6 +99,12 @@ func (s *ScraperService) syncMediaCredits(ctx context.Context, target PersonCred
 			zap.Int("tmdb_id", target.TMDbID),
 			zap.Error(enrichErr))
 	}
+	// 演职员刚刷新完，顺手把这批人的头像落到本地：新刮的片子当场就有本地头像，
+	// 不用等下一轮全库补采。放在 syncMediaCredits 里而不是后台任务体里，
+	// 因为「手动刷新演职员」直接调本函数、不走 runMediaCreditsSyncTask。
+	if res.Cast > 0 {
+		s.scheduleCastAvatarDownloads(ctx, target.MediaID)
+	}
 	return res, enriched, nil
 }
 
@@ -125,6 +131,24 @@ func (s *ScraperService) runMediaCreditsSyncTask(ctx context.Context, target Per
 		zap.Int("cast", res.Cast),
 		zap.Int("crew", res.Crew),
 		zap.Int("enriched", enriched))
+}
+
+// scheduleCastAvatarDownloads 异步给一条媒体的前 N 位 cast 下载头像。
+func (s *ScraperService) scheduleCastAvatarDownloads(ctx context.Context, mediaID string) {
+	mediaID = strings.TrimSpace(mediaID)
+	if s == nil || s.persons == nil || mediaID == "" {
+		return
+	}
+	base := context.WithoutCancel(ctx)
+	helper.Go(s.log, "scraper.personAvatars", func() {
+		ok, failed := s.persons.DownloadMediaCastAvatars(base, mediaID, personAvatarPerMediaLimit)
+		if ok > 0 || failed > 0 {
+			s.log.Debug("下载媒体演员头像完成",
+				zap.String("media_id", mediaID),
+				zap.Int("ok", ok),
+				zap.Int("failed", failed))
+		}
+	})
 }
 
 // scheduleMediaCreditsSync 异步采集一条媒体的演职员，绝不阻塞调用方。
@@ -373,6 +397,11 @@ func (s *ScraperService) scheduleMediaPeopleBackfill(ctx context.Context) {
 		}
 		if synced > 0 {
 			s.log.Info("扫描后补采媒体人员完成", zap.Int("media", synced))
+		}
+		// 顺带把「有远程地址但本地还没下载」的头像补一批（每次最多 50 人，
+		// 剩下的留给下一次扫描，增量推进，不一次打完 2500+ 人）。
+		if ok, failed := s.persons.DownloadMissingAvatars(taskCtx, personAvatarBatchLimit); ok > 0 || failed > 0 {
+			s.log.Info("扫描后补采人员头像完成", zap.Int("ok", ok), zap.Int("failed", failed))
 		}
 	})
 }

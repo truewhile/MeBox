@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -27,6 +29,7 @@ type PersonView struct {
 	Name         string  `json:"name"`
 	OriginalName string  `json:"original_name,omitempty"`
 	ProfileURL   string  `json:"profile_url,omitempty"`
+	AvatarPath   string  `json:"avatar_path,omitempty"`
 	Overview     string  `json:"overview,omitempty"`
 	Birthday     string  `json:"birthday,omitempty"`
 	Deathday     string  `json:"deathday,omitempty"`
@@ -72,6 +75,8 @@ type MediaPersonView struct {
 	Department string `json:"department,omitempty"`
 	Order      int    `json:"order"`
 	ProfileURL string `json:"profile_url,omitempty"`
+	// AvatarPath 是本地头像绝对路径，空串表示还没下载过。前端用它判断「这个人有没有图」。
+	AvatarPath string `json:"avatar_path,omitempty"`
 }
 
 // PersonQueryService 是人员数据的只读查询服务。
@@ -172,12 +177,36 @@ func (s *PersonQueryService) ProfileURL(ctx context.Context, idOrName string) st
 		return ""
 	}
 	if row, err := s.repo.GetPersonByID(ctx, key); err == nil && row != nil {
-		return strings.TrimSpace(row.ProfileURL)
+		return s.personImageSource(row)
 	}
 	if row, err := s.repo.FindPersonByName(ctx, key); err == nil && row != nil {
-		return strings.TrimSpace(row.ProfileURL)
+		return s.personImageSource(row)
 	}
 	return ""
+}
+
+// personImageSource 决定这位人员的头像从哪来：本地文件优先，远程地址兜底。
+//
+// 必须 stat 一次：avatar_path 里记的路径可能因为手工清理目录、换盘符而失效，
+// 直接返回死路径会让图片代理 404，反而不如回退到远程地址。
+// 历史行可能存的是相对路径（DataDir 默认 "./data"），这里 Abs 一次再 stat：
+// 图片代理的白名单是按绝对路径比对的，相对路径一定被判越权。
+func (s *PersonQueryService) personImageSource(row *model.Person) string {
+	if row == nil {
+		return ""
+	}
+	local := strings.TrimSpace(row.AvatarPath)
+	if local != "" && !filepath.IsAbs(local) {
+		if abs, err := filepath.Abs(local); err == nil {
+			local = abs
+		}
+	}
+	if local != "" {
+		if info, err := os.Stat(local); err == nil && info.Size() > 0 {
+			return local
+		}
+	}
+	return strings.TrimSpace(row.ProfileURL)
 }
 
 // PeopleForMedia 返回一条媒体的演职员视图，按关系表的 kind / order 排好序。
@@ -230,6 +259,7 @@ func (s *PersonQueryService) PeopleForMedia(ctx context.Context, mediaID string)
 			Department: strings.TrimSpace(rel.Department),
 			Order:      rel.Order,
 			ProfileURL: strings.TrimSpace(person.ProfileURL),
+			AvatarPath: strings.TrimSpace(person.AvatarPath),
 		})
 	}
 	return views, nil
@@ -243,6 +273,7 @@ func personView(row model.Person) PersonView {
 		OriginalName: row.OriginalName,
 		TMDBPersonID: row.TMDBPersonID,
 		ProfileURL:   row.ProfileURL,
+		AvatarPath:   row.AvatarPath,
 		Overview:     row.Overview,
 		Birthday:     row.Birthday,
 		Deathday:     row.Deathday,

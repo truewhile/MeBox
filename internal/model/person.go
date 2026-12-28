@@ -14,12 +14,18 @@ import (
 // Source 标明数据来源：tmdb / metatable / local。模型刻意不只为 TMDb 服务，
 // MetaTube 的演员与 NFO 的 Directors/Actors 后续都能落进同一张表。
 type Person struct {
-	ID           string    `gorm:"primaryKey;type:varchar(36)" json:"id"`
-	Name         string    `gorm:"size:255;not null;index" json:"name"`
-	OriginalName string    `gorm:"size:255" json:"original_name,omitempty"`
-	Source       string    `gorm:"size:16;not null;default:tmdb;index" json:"source"`
-	TMDBPersonID int64     `gorm:"column:tmdb_person_id;uniqueIndex" json:"tmdb_person_id"`
-	ProfileURL   string    `gorm:"size:1024" json:"profile_url,omitempty"`
+	ID           string `gorm:"primaryKey;type:varchar(36)" json:"id"`
+	Name         string `gorm:"size:255;not null;index" json:"name"`
+	OriginalName string `gorm:"size:255" json:"original_name,omitempty"`
+	Source       string `gorm:"size:16;not null;default:tmdb;index" json:"source"`
+	TMDBPersonID int64  `gorm:"column:tmdb_person_id;uniqueIndex" json:"tmdb_person_id"`
+	ProfileURL   string `gorm:"size:1024" json:"profile_url,omitempty"`
+	// AvatarPath 是下载到本机的头像绝对路径，空串表示还没下载过。
+	//
+	// ProfileURL 仍然是「来源地址」（TMDb 的 https 链接），这里是「本地副本」：
+	// 出图时优先用本地文件，远程地址只作兜底。两者并存才能做到「断网也能看头像」，
+	// 同时在源头换图时保留重新下载的线索。
+	AvatarPath   string    `gorm:"size:1024" json:"avatar_path,omitempty"`
 	Overview     string    `gorm:"type:text" json:"overview,omitempty"`
 	Birthday     string    `gorm:"size:32" json:"birthday,omitempty"`
 	Deathday     string    `gorm:"size:32" json:"deathday,omitempty"`

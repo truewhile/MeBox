@@ -664,3 +664,72 @@ func (r *PersonRepository) FillPersonDetails(ctx context.Context, tmdbID int64, 
 	}
 	return stored, nil
 }
+
+// SetPersonAvatarPath 只回填 avatar_path 一列。
+//
+// 刻意不用 Save / Updates 整行写：头像下载是后台任务，和简介补全、采集 upsert
+// 同时跑，整行更新会把别人刚写进去的 overview / birthday 覆盖回旧值。
+func (r *PersonRepository) SetPersonAvatarPath(ctx context.Context, personID, avatarPath string) error {
+	personID = strings.TrimSpace(personID)
+	if r == nil || r.db == nil || personID == "" {
+		return nil
+	}
+	return r.db.WithContext(ctx).
+		Model(&model.Person{}).
+		Where("id = ?", personID).
+		UpdateColumn("avatar_path", strings.TrimSpace(avatarPath)).Error
+}
+
+// ListPersonsMissingAvatar 取「有远程地址但本地还没下载」的人，按热门度降序。
+//
+// popularity 为 0 的人是 NFO 来源的本地演员（没有 TMDb 数据），排在最后：
+// 他们没有 profile_url，本来就不会被这个查询选中。
+func (r *PersonRepository) ListPersonsMissingAvatar(ctx context.Context, limit int) ([]model.Person, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	var rows []model.Person
+	err := r.db.WithContext(ctx).
+		Where("(avatar_path IS NULL OR avatar_path = '') AND profile_url <> ''").
+		Order("popularity DESC, updated_at DESC").
+		Limit(limit).
+		Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list persons missing avatar: %w", err)
+	}
+	return rows, nil
+}
+
+// ListMediaCastPersons 取一条媒体 cast 涉及的人员行，按片尾字幕顺序、最多 limit 条。
+//
+// 刮削写完演职员后用它给这批人下载头像：只处理这一条媒体的人，
+// 不做全库扫描（14k 人的全库批量交给 ListPersonsMissingAvatar 分批推进）。
+//
+// 只取有 profile_url 的人：库里 82% 的人员没有远程地址，带着他们占名额会让
+// limit=20 的批次整批空转（实测一部 137 位 cast 的片子只有 9 位有头像地址，
+// 前 20 位恰好一个都没有时就一张图都下不到）。
+func (r *PersonRepository) ListMediaCastPersons(ctx context.Context, mediaID string, limit int) ([]model.Person, error) {
+	mediaID = strings.TrimSpace(mediaID)
+	if r == nil || r.db == nil || mediaID == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	var rows []model.Person
+	err := r.db.WithContext(ctx).
+		Model(&model.Person{}).
+		Joins("JOIN media_people AS mp ON mp.person_id = persons.id").
+		Where("mp.media_id = ? AND mp.kind = ?", mediaID, model.MediaPersonKindCast).
+		Where("persons.profile_url <> ''").
+		Order("mp.billing_order ASC").
+		Limit(limit).
+		Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list media cast persons: %w", err)
+	}
+	return rows, nil
+}
