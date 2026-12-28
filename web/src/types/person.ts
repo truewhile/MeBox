@@ -25,9 +25,16 @@ export interface Credit {
 export interface MediaPerson {
   id: string
   name: string
-  role?: 'Actor' | 'Director' | 'Writer'
+  /** cast / crew，后端 media_people.kind 原样下发。 */
+  kind?: 'cast' | 'crew'
+  role?: 'Actor' | 'Director' | 'Writer' | 'Producer'
   character?: string
   profile_url?: string
+  /**
+   * 本地已下载的头像文件绝对路径（persons.avatar_path）。
+   * 可选：后端尚未下发该字段时为空，前端按「没有头像」处理。
+   */
+  avatar_path?: string
 }
 
 /** GET /api/persons/:id 的响应：人物本身 + 参演作品。 */
